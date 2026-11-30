@@ -6,8 +6,9 @@
   <title>Nihongo Puente — Japonés para Hispanohablantes Bilingües</title>
 
   <!-- PWA & iPadOS Home Screen App -->
-  <link rel="manifest" href="/manifest.json" />
+  <link rel="manifest" href="/manifest.json" crossorigin="use-credentials" />
   <meta name="theme-color" content="#1B6B72" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Nihongo Puente" />
@@ -600,7 +601,7 @@
   <!-- Visible Audio Playback Indicator -->
   <div class="audio-toast" id="audioToast" role="status" aria-live="polite">
     <span class="audio-dot"></span>
-    <span id="audioToastText">Reproduciendo audio...</span>
+    <span id="audioToastText"></span>
   </div>
 
   <!-- Top Header -->
@@ -1868,6 +1869,6 @@ if (localStorage.getItem(PIN_KEY)) {
   pullFromNetlify();
 }
 </script>
-<script src="/js/mes-loader.js?v=20261127"></script>
+<script src="/js/mes-loader.js?v=20261130b"></script>
 </body>
 </html>

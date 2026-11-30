@@ -1,19 +1,78 @@
 (function initPedagogicalEngine() {
+  /* =========================================================
+     1. CLEAR STALE SERVICE WORKERS ONCE
+  ========================================================= */
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.getRegistrations().then((regs) => {
-      regs.forEach((r) => r.unregister());
+      if (regs.length > 0) {
+        Promise.all(regs.map((r) => r.unregister())).then(() => {
+          if (!sessionStorage.getItem('sw_cleared_v20261130b')) {
+            sessionStorage.setItem('sw_cleared_v20261130b', '1');
+            window.location.reload();
+          }
+        });
+      }
     }).catch(() => {});
   }
 
   if (!state.blockMastery) state.blockMastery = {};
   const hasDone = (reqId) => !reqId || state.completedLessons.includes(reqId);
 
+  // Romaji toggle ONLY for Lesson 0 & Lesson 1 (default SÍ)
+  window._introRomajiOn = true;
+  window.toggleIntroRomaji = function () {
+    window._introRomajiOn = !window._introRomajiOn;
+    renderLessonWorkspace();
+  };
+
   /* =========================================================
-     AUDIO LIVE-REGION CLEAN ON LOAD + KANA-ONLY TTS
+     2. CONSISTENT "SEPARA LA ORACIÓN" COLOR STYLES
+  ========================================================= */
+  if (!document.getElementById('puenteKidStyles')) {
+    const st = document.createElement('style');
+    st.id = 'puenteKidStyles';
+    st.textContent = `
+      .sp-chip { display:inline-block; padding:2px 7px; border-radius:6px; font-weight:700; margin:2px 2px; font-size:0.86rem; }
+      .sp-topic { background:#ccfbf1; color:#0f766e; border:1px solid #99f6e4; }
+      .sp-object { background:#fef3c7; color:#b45309; border:1px solid #fde68a; }
+      .sp-place { background:#ede9fe; color:#6d28d9; border:1px solid #ddd6fe; }
+      .sp-verb { background:#dcfce7; color:#15803d; border:1px solid #bbf7d0; }
+      .sp-particle { background:#ffe4e6; color:#be123c; border:1px solid #fecdd3; }
+      .chunk.topic { border-color:#0f766e !important; background:#f0fdfa !important; }
+      .chunk.object { border-color:#b45309 !important; background:#fffbeb !important; }
+      .chunk.place { border-color:#6d28d9 !important; background:#f5f3ff !important; }
+      .chunk.verb { border-color:#15803d !important; background:#f0fdf4 !important; }
+      .chunk.particle { border-color:#be123c !important; background:#fff1f2 !important; }
+      .mini-clase-grid { display:grid; gap:6px; margin-top:6px; font-size:0.86rem; line-height:1.5; }
+      .mini-formula { background:var(--card, #fff); border:1px dashed var(--teal, #0f766e); padding:6px 10px; border-radius:8px; font-weight:700; }
+      .mini-fuentes { font-size:0.74rem; color:var(--muted, #64748b); margin-top:6px; border-top:1px solid rgba(0,0,0,0.08); padding-top:4px; }
+    `;
+    document.head.appendChild(st);
+  }
+
+  const sp = {
+    t: (txt) => `<span class="sp-chip sp-topic">${txt}</span>`,
+    o: (txt) => `<span class="sp-chip sp-object">${txt}</span>`,
+    pl: (txt) => `<span class="sp-chip sp-place">${txt}</span>`,
+    v: (txt) => `<span class="sp-chip sp-verb">${txt}</span>`,
+    p: (txt) => `<span class="sp-chip sp-particle">${txt}</span>`
+  };
+
+  const colorLegendHtml = `
+    <div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center;font-size:0.74rem;margin:6px 0 8px;">
+      <span style="color:var(--muted);font-weight:700;">Colores:</span>
+      ${sp.t('Tema')} ${sp.p('Partícula')} ${sp.pl('Lugar/Tiempo')} ${sp.o('Objeto')} ${sp.v('Verbo/Cierre')}
+    </div>`;
+
+  /* =========================================================
+     3. PART A: END-TO-END AUDIO ENGINE (GESTURE-SAFE + VISIBLE ERRORS)
   ========================================================= */
   let currentAudioEl = null;
+  let currentBlobUrl = null;
   let audioSafetyTimer = null;
-  let audioWarmedUp = false;
+  let ttsBackend = 'webspeech'; // default gesture-safe until Netlify TTS proves 200 audio/*
+  let netlifyTtsStatus = 'Verificando /.netlify/functions/tts...';
+  let cachedJpVoice = null;
 
   function clearAudioIndicator() {
     clearTimeout(audioSafetyTimer);
@@ -26,162 +85,308 @@
   }
   clearAudioIndicator();
 
-  function warmUpAudioOnce() {
-    if (audioWarmedUp) return;
-    audioWarmedUp = true;
-    try {
-      if (typeof initAudio === 'function') initAudio();
-      if ('speechSynthesis' in window) {
-        window.speechSynthesis.getVoices();
-        const u = new SpeechSynthesisUtterance('');
-        u.volume = 0; u.lang = 'ja-JP';
-        window.speechSynthesis.speak(u);
+  function showAudioMessage(msg, durationMs = 5500) {
+    if (typeof showAudioToast === 'function') {
+      showAudioToast(msg, durationMs);
+    } else {
+      const t = document.getElementById('audioToast');
+      if (t) {
+        t.textContent = msg;
+        t.classList.add('show');
       }
-    } catch (_) {}
+    }
+    clearTimeout(audioSafetyTimer);
+    audioSafetyTimer = setTimeout(clearAudioIndicator, durationMs + 500);
   }
-  ['pointerdown', 'touchstart', 'click'].forEach((e) =>
-    document.addEventListener(e, warmUpAudioOnce, { once: true, passive: true })
-  );
 
-  function speakViaSpeechSynthesis(text, rate, label) {
-    if (!('speechSynthesis' in window)) { clearAudioIndicator(); return; }
+  function refreshJpVoice() {
+    if (!('speechSynthesis' in window)) return null;
+    const voices = window.speechSynthesis.getVoices() || [];
+    cachedJpVoice =
+      voices.find((v) => v.lang === 'ja-JP' && v.localService) ||
+      voices.find((v) => v.lang === 'ja-JP') ||
+      voices.find((v) => (v.lang || '').toLowerCase().startsWith('ja')) ||
+      null;
+    return cachedJpVoice;
+  }
+  if ('speechSynthesis' in window) {
+    refreshJpVoice();
+    window.speechSynthesis.onvoiceschanged = refreshJpVoice;
+  }
+
+  // Silent reachability probe on load (NO audio playback on load)
+  async function probeNetlifyTTS() {
     try {
-      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) window.speechSynthesis.cancel();
-      const voices = window.speechSynthesis.getVoices();
-      const jpVoice = voices.find((v) => v.lang === 'ja-JP' && v.localService) || voices.find((v) => v.lang.toLowerCase().startsWith('ja')) || null;
-      const u = new SpeechSynthesisUtterance(text);
-      u.lang = 'ja-JP'; if (jpVoice) u.voice = jpVoice; u.rate = rate;
-      u.onend = clearAudioIndicator; u.onerror = clearAudioIndicator;
-      if (typeof showAudioToast === 'function') showAudioToast(label, 5000);
-      clearTimeout(audioSafetyTimer);
-      audioSafetyTimer = setTimeout(clearAudioIndicator, 5500);
+      const res = await fetch('/.netlify/functions/tts?q=%E3%81%82', {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store'
+      });
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.ok && ct.startsWith('audio/')) {
+        ttsBackend = 'netlify';
+        netlifyTtsStatus = `Netlify TTS activo (HTTP ${res.status}, ${ct})`;
+      } else {
+        ttsBackend = 'webspeech';
+        netlifyTtsStatus = res.status === 401
+          ? 'Netlify TTS bloqueado (HTTP 401 por protección del sitio); usando voz japonesa del dispositivo.'
+          : `Netlify TTS no devolvió audio (HTTP ${res.status}, ${ct || 'sin tipo'}); usando voz del dispositivo.`;
+      }
+    } catch (err) {
+      ttsBackend = 'webspeech';
+      netlifyTtsStatus = `Netlify TTS no alcanzable (${err?.message || 'red'}); usando voz del dispositivo.`;
+    }
+  }
+  probeNetlifyTTS();
+
+  function normalizeJapaneseForTTS(raw) {
+    let clean = String(raw || '').trim();
+    if (/^ai(\s+ai)?$/i.test(clean)) return 'あい';
+    if (/^ie$/i.test(clean)) return 'いえ';
+    if (/^ue$/i.test(clean)) return 'うえ';
+    if (/^ao$/i.test(clean)) return 'あお';
+    if (/^au$/i.test(clean)) return 'あう';
+    if (/^oi$/i.test(clean)) return 'おい';
+    return clean;
+  }
+
+  function speakViaWebSpeech(cleanText, speed, displayLabel, onResult) {
+    if (!('speechSynthesis' in window)) {
+      const errMsg = '⚠️ Tu navegador no soporta síntesis de voz (Web Speech API) y Netlify TTS no está disponible.';
+      showAudioMessage(errMsg, 7000);
+      if (onResult) onResult(false, errMsg);
+      return;
+    }
+    try {
+      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+        window.speechSynthesis.cancel();
+      }
+      const jpVoice = refreshJpVoice();
+      const u = new SpeechSynthesisUtterance(cleanText);
+      u.lang = 'ja-JP';
+      if (jpVoice) u.voice = jpVoice;
+      u.rate = Math.min(1.25, Math.max(0.65, speed));
+      u.onstart = () => {
+        showAudioMessage(`🔊 Reproduciendo: ${displayLabel}`, 6000);
+      };
+      u.onend = () => {
+        clearAudioIndicator();
+        if (onResult) {
+          const vInfo = jpVoice ? `${jpVoice.name} (${jpVoice.lang})` : 'voz predeterminada ja-JP';
+          onResult(true, `✅ Audio OK (Web Speech API • ${vInfo}). ${netlifyTtsStatus}`);
+        }
+      };
+      u.onerror = (ev) => {
+        const reason = ev?.error || 'error desconocido';
+        const errMsg = `⚠️ Falló Web Speech API (${reason}). Verifica que el dispositivo no esté en silencio y tenga voz japonesa (ja-JP).`;
+        showAudioMessage(errMsg, 7000);
+        if (onResult) onResult(false, errMsg);
+      };
+      showAudioMessage(`🔊 Reproduciendo: ${displayLabel}`, 6000);
       window.speechSynthesis.speak(u);
-    } catch (_) { clearAudioIndicator(); }
+    } catch (err) {
+      const errMsg = `⚠️ Error al iniciar audio: ${err?.message || err}`;
+      showAudioMessage(errMsg, 7000);
+      if (onResult) onResult(false, errMsg);
+    }
   }
 
-  window.speakJP = function (text, rate = null, displayLabel = null) {
+  window.speakJP = function (text, rate = null, displayLabel = null, onResult = null) {
     if (!text) return;
-    warmUpAudioOnce();
-    let cleanText = String(text).trim();
-    if (/^ai(\s+ai)?$/i.test(cleanText)) cleanText = 'あい';
+    const cleanText = normalizeJapaneseForTTS(text);
     const speed = rate || parseFloat(document.getElementById('speedSelect')?.value || '0.92');
-    const label = `🔊 Reproduciendo: ${displayLabel || cleanText}`;
-    try {
-      if (currentAudioEl) { currentAudioEl.onended = null; currentAudioEl.onerror = null; currentAudioEl.pause(); currentAudioEl = null; }
-      if (typeof showAudioToast === 'function') showAudioToast(label, 6000);
-      clearTimeout(audioSafetyTimer);
-      audioSafetyTimer = setTimeout(clearAudioIndicator, 6500);
-      const audio = new Audio(`/.netlify/functions/tts?q=${encodeURIComponent(cleanText)}`);
-      audio.playbackRate = Math.min(1.25, Math.max(0.65, speed));
-      currentAudioEl = audio;
-      audio.onended = () => { if (currentAudioEl === audio) currentAudioEl = null; clearAudioIndicator(); };
-      audio.onerror = () => { if (currentAudioEl === audio) currentAudioEl = null; speakViaSpeechSynthesis(cleanText, speed, label); };
-      const p = audio.play();
-      if (p && p.catch) p.catch(() => { if (currentAudioEl === audio) currentAudioEl = null; speakViaSpeechSynthesis(cleanText, speed, label); });
-    } catch (_) { speakViaSpeechSynthesis(cleanText, speed, label); }
+    const label = displayLabel || cleanText;
+
+    if (currentAudioEl) {
+      currentAudioEl.onended = null;
+      currentAudioEl.onerror = null;
+      currentAudioEl.pause();
+      currentAudioEl = null;
+    }
+    if (currentBlobUrl) {
+      URL.revokeObjectURL(currentBlobUrl);
+      currentBlobUrl = null;
+    }
+
+    // Gesture-safe path: if Netlify TTS is NOT confirmed 200 audio/*, run Web Speech synchronously
+    if (ttsBackend !== 'netlify') {
+      speakViaWebSpeech(cleanText, speed, label, onResult);
+      return;
+    }
+
+    // Netlify TTS confirmed reachable: create Audio synchronously inside gesture, then fetch with credentials
+    const audio = new Audio();
+    currentAudioEl = audio;
+    showAudioMessage(`🔊 Reproduciendo: ${label}`, 6500);
+
+    fetch(`/.netlify/functions/tts?q=${encodeURIComponent(cleanText)}`, {
+      credentials: 'include',
+      cache: 'no-store'
+    })
+      .then((res) => {
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!res.ok || !ct.startsWith('audio/')) {
+          throw new Error(`HTTP ${res.status} (${ct || 'sin audio'})`);
+        }
+        return res.blob();
+      })
+      .then((blob) => {
+        const url = URL.createObjectURL(blob);
+        currentBlobUrl = url;
+        audio.src = url;
+        audio.playbackRate = Math.min(1.25, Math.max(0.65, speed));
+        audio.onended = () => {
+          if (currentAudioEl === audio) currentAudioEl = null;
+          clearAudioIndicator();
+          if (onResult) onResult(true, `✅ Audio OK (${netlifyTtsStatus})`);
+        };
+        audio.onerror = () => {
+          ttsBackend = 'webspeech';
+          netlifyTtsStatus = 'Netlify TTS falló al decodificar; cambiando a Web Speech API.';
+          speakViaWebSpeech(cleanText, speed, label, onResult);
+        };
+        const p = audio.play();
+        if (p && p.catch) {
+          p.catch((err) => {
+            const errMsg = `⚠️ Bloqueo de audio en navegador (${err?.name || 'Error'}). Reintentando con voz del dispositivo...`;
+            showAudioMessage(errMsg, 6000);
+            ttsBackend = 'webspeech';
+            speakViaWebSpeech(cleanText, speed, label, onResult);
+          });
+        }
+      })
+      .catch((err) => {
+        ttsBackend = 'webspeech';
+        netlifyTtsStatus = `Netlify TTS error (${err?.message || 'red'}); usando Web Speech API.`;
+        speakViaWebSpeech(cleanText, speed, label, onResult);
+      });
+  };
+
+  window.runAudioTest = function (targetId) {
+    const out = document.getElementById(targetId);
+    if (out) {
+      out.style.color = 'var(--muted)';
+      out.textContent = 'Probando audio japonés ("あい")...';
+    }
+    window.speakJP('あい', 0.9, 'あい (prueba)', (ok, msg) => {
+      if (out) {
+        out.style.color = ok ? 'var(--green)' : 'var(--coral)';
+        out.textContent = msg;
+      }
+    });
   };
 
   /* =========================================================
-     MONTH 1 CURRICULUM (33 UNITS: KANA + GRAMMAR + KJ1–KJ8)
+     4. MONTH 1 CURRICULUM (34 UNITS: LESSON 0 + KANA + GRAMMAR + KJ1–KJ8)
   ========================================================= */
   const mkKana = (pairs, role = 'topic') =>
     pairs.map(([jp, romaji, noteES]) => ({ jp, romaji, role, noteES, noteEN: noteES }));
 
   const fullCurriculum = [
     {
+      id: 'u0', isScript: true, title: '0. Empieza aquí (Guía Cero)', tag: 'Inicio',
+      stage1Label: 'Etapa 1 • Cómo Funciona el Japonés y Esta App',
+      stage2Label: 'Etapa 2 • Vista Previa (Solo Reconocimiento)',
+      stage3Label: 'Etapa 3 • Comprueba lo Básico',
+      ruleES: 'Antes de tu primera letra, revisa el mapa completo y prueba tu audio. Todo aquí es vista previa: nunca evaluamos algo que no hayas aprendido antes.',
+      ruleEN: 'A 2-minute beginner map before your first character.',
+      chunks: [
+        { jp: 'Hiragana', romaji: 'ej. あ (a) • preview', role: 'topic', noteES: 'Sonidos nativos y gramática. Es tu primer objetivo.', noteEN: 'Native sounds & grammar.' },
+        { jp: 'Katakana', romaji: 'ej. タコス (takosu) • preview', role: 'object', noteES: 'Palabras extranjeras (mismos sonidos, trazos rectos).', noteEN: 'Loanwords.' },
+        { jp: 'Kanji', romaji: 'ej. 一 (ichi = 1) • preview', role: 'verb', noteES: 'Símbolos con significado. Los verás de uno en uno.', noteEN: 'Meaning symbols.' }
+      ],
+      puzzlePromptES: '¿Cuál escritura se usa para palabras extranjeras (como "tacos")?',
+      puzzlePromptEN: 'Which script is used for foreign words?',
+      puzzleAnswer: ['Katakana'], puzzleDistractors: ['Hiragana', 'Kanji']
+    },
+    {
       id: 'u1', isScript: true, title: '1. Vocales Puras (あいうえお)', tag: 'Hiragana 1/7',
       stage1Label: 'Etapa 1 • El Sonido (60s)', stage2Label: 'Etapa 2 • Conoce las 5 Vocales (Individuales)', stage3Label: 'Etapa 3 • Decodifica tu Primera Palabra',
-      ruleES: 'Hoy no vas a memorizar gramática: vas a desbloquear 5 formas que suenan igual que en español mexicano (a, i, u, e, o). Único detalle: en la "u" (う) relaja los labios sin hacer trompita.',
-      ruleEN: 'Unlock 5 shapes that sound just like Spanish vowels (a, i, u, e, o). Keep "u" (う) unrounded.',
+      ruleES: 'Desbloquea 5 formas que suenan igual que en español mexicano (a, i, u, e, o). En "u" (う) relaja los labios sin redondearlos.',
+      ruleEN: 'Unlock 5 shapes that sound like Spanish vowels (a, i, u, e, o).',
       chunks: mkKana([
         ['あ','a','Suena "a" limpia. Gancho: una "a" con cruz arriba.'],
         ['い','i','Suena "i" limpia. Gancho: dos palitos "i"guales.'],
-        ['う','u','Suena "u" relajada. Gancho: una "u" acostada.'],
-        ['え','e','Suena "e" limpia. Gancho: corredor con "e"nergía.'],
-        ['お','o','Suena "o" limpia. Gancho: círculo abajo como una "o".']
+        ['う','u','Suena "u" relajada sin trompita.'],
+        ['え','e','Suena "e" limpia.'],
+        ['お','o','Suena "o" limpia.']
       ]),
       puzzlePromptES: 'Usa las 5 vocales de abajo para escribir "ai" (amor):',
-      puzzlePromptEN: 'Spell "ai" (love) using the 5 vowels:',
+      puzzlePromptEN: 'Spell "ai" (love):',
       puzzleAnswer: ['あ','い'], puzzleDistractors: ['う','え','お']
     },
     {
       id: 'u2', isScript: true, title: '2. La "R" Suave (らりるれろ)', tag: 'Hiragana 2/7',
       stage1Label: 'Etapa 1 • El Sonido (60s)', stage2Label: 'Etapa 2 • La Fila R (らりるれろ)', stage3Label: 'Etapa 3 • Combina Vocales + Fila R',
-      ruleES: 'La R japonesa es tu "r" suave de "pero" o "caro" (nunca "perro"). Combínala con las 5 vocales que ya aprendiste.',
-      ruleEN: 'Japanese R is a single soft tap like Spanish "pero". Combine it with the 5 vowels.',
+      ruleES: 'La R japonesa es tu "r" suave de "pero" o "caro" (nunca "perro"). Combínala con las 5 vocales.',
+      ruleEN: 'Japanese R is a single soft tap like Spanish "pero".',
       chunks: mkKana([
         ['ら','ra','r suave + a.'],['り','ri','r suave + i.'],['る','ru','r suave + u.'],['れ','re','r suave + e.'],['ろ','ro','r suave + o.']
       ]),
-      puzzlePromptES: 'Usa solo letras que ya conoces para escribir "iro" (color):',
-      puzzlePromptEN: 'Spell "iro" (color):',
+      puzzlePromptES: 'Escribe "iro" (color):', puzzlePromptEN: 'Spell "iro":',
       puzzleAnswer: ['い','ろ'], puzzleDistractors: ['ら','る','あ']
     },
     {
       id: 'h3', isScript: true, title: 'H3. Filas K y G (かきくけこ・がぎぐげご)', tag: 'Hiragana 3/7',
       stage1Label: 'Etapa 1 • Sonidos K y Dakuten (゛)', stage2Label: 'Etapa 2 • Escucha y Repite (K / G)', stage3Label: 'Etapa 3 • Escribe una Palabra',
-      ruleES: 'Aprende la fila K (ka, ki, ku, ke, ko). Con dos comillas arriba a la derecha (゛dakuten), K se vuelve G suave (ga, gi, gu, ge, go).',
-      ruleEN: 'Learn K-row. Adding dakuten (゛) turns K into G.',
+      ruleES: 'Fila K (ka, ki, ku, ke, ko). Con dakuten (゛), K se sonoriza a G suave (ga, gi, gu, ge, go).',
+      ruleEN: 'K-row and voiced G-row.',
       chunks: mkKana([
         ['か','ka','k+a'],['き','ki','k+i'],['く','ku','k+u'],['け','ke','k+e'],['こ','ko','k+o'],
         ['が','ga','か+゛'],['ぎ','gi','き+゛'],['ぐ','gu','く+゛'],['げ','ge','け+゛'],['ご','go','こ+゛']
       ]),
-      puzzlePromptES: 'Escribe "kore" (esto) usando letras de H3 y L2:',
-      puzzlePromptEN: 'Spell "kore" (this):',
+      puzzlePromptES: 'Escribe "kore" (esto):', puzzlePromptEN: 'Spell "kore":',
       puzzleAnswer: ['こ','れ'], puzzleDistractors: ['か','き','ろ']
     },
     {
       id: 'h4', isScript: true, title: 'H4. Filas S y Z (さしすせそ・ざじずぜぞ)', tag: 'Hiragana 4/7',
       stage1Label: 'Etapa 1 • Sonidos S y Z', stage2Label: 'Etapa 2 • Escucha y Repite (S / Z)', stage3Label: 'Etapa 3 • Escribe una Palabra',
-      ruleES: 'Fila S: sa, shi, su, se, so. Con comillas (゛) se vuelve Z/J: za, ji, zu, ze, zo.',
+      ruleES: 'Fila S: sa, shi, su, se, so. Con dakuten (゛) se sonoriza a Z/J: za, ji, zu, ze, zo.',
       ruleEN: 'S-row (shi) and dakuten Z-row (ji).',
       chunks: mkKana([
-        ['さ','sa','s+a'],['し','shi','sh+i'],['す','su','s+u'],['せ','se','s+e'],['そ','so','s+o'],
+        ['さ','sa','s+a'],['し','shi','sh+i (nunca "si")'],['す','su','s+u'],['せ','se','s+e'],['そ','so','s+o'],
         ['ざ','za','さ+゛'],['じ','ji','し+゛'],['ず','zu','す+゛'],['ぜ','ze','せ+゛'],['ぞ','zo','そ+゛']
       ]),
-      puzzlePromptES: 'Escribe "sushi" (すし):',
-      puzzlePromptEN: 'Spell "sushi":',
+      puzzlePromptES: 'Escribe "sushi" (すし):', puzzlePromptEN: 'Spell "sushi":',
       puzzleAnswer: ['す','し'], puzzleDistractors: ['さ','せ','そ']
     },
     {
       id: 'h5', isScript: true, title: 'H5. Filas T y D (たちつてと・だぢづでど)', tag: 'Hiragana 5/7',
       stage1Label: 'Etapa 1 • Sonidos T y D (Completo)', stage2Label: 'Etapa 2 • Escucha y Repite (T / D)', stage3Label: 'Etapa 3 • Escribe una Palabra',
-      ruleES: 'Fila T: ta, chi, tsu, te, to. Con comillas (゛) se vuelve D: da, ji (ぢ), zu (づ), de, do.',
+      ruleES: 'Fila T: ta, chi, tsu, te, to. Con dakuten (゛): da, ji (ぢ = mismo sonido que じ), zu (づ = mismo sonido que ず), de, do.',
       ruleEN: 'T-row (chi, tsu) and full dakuten D-row.',
       chunks: mkKana([
         ['た','ta','t+a'],['ち','chi','ch+i'],['つ','tsu','ts+u'],['て','te','t+e'],['と','to','t+o'],
-        ['だ','da','た+゛'],['ぢ','ji','ち+゛'],['づ','zu','つ+゛'],['で','de','て+゛'],['ど','do','と+゛']
+        ['だ','da','た+゛'],['ぢ','ji','ち+゛ (suena igual que じ)'],['づ','zu','つ+゛ (suena igual que ず)'],['で','de','て+゛'],['ど','do','と+゛']
       ]),
-      puzzlePromptES: 'Escribe "desu" (です = es/soy):',
-      puzzlePromptEN: 'Spell "desu":',
+      puzzlePromptES: 'Escribe "desu" (です = es/soy):', puzzlePromptEN: 'Spell "desu":',
       puzzleAnswer: ['で','す'], puzzleDistractors: ['て','た','と']
     },
     {
       id: 'h6', isScript: true, title: 'H6. Filas N y H/B/P (なにぬねの・はばぱ)', tag: 'Hiragana 6/7',
       stage1Label: 'Etapa 1 • Filas N, H, B y P (Completo)', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Escribe una Palabra',
-      ruleES: 'Fila N (na–no) y Fila H (ha–ho). Comillas (゛) da B completa (ba–bo) y circulito (゜) da P completa (pa–po).',
+      ruleES: 'Fila N (na–no) y Fila H (ha–ho). Dakuten (゛) da B completa (ba–bo) y handakuten (゜) da P completa (pa–po).',
       ruleEN: 'N-row and full H/B/P rows.',
       chunks: mkKana([
         ['な','na','n+a'],['に','ni','n+i'],['ぬ','nu','n+u'],['ね','ne','n+e'],['の','no','n+o'],
-        ['は','ha','h+a (partícula "wa")'],['ひ','hi','h+i'],['ふ','fu','f+u'],['へ','he','h+e'],['ほ','ho','h+o'],
+        ['は','ha','h+a (partícula: "wa")'],['ひ','hi','h+i'],['ふ','fu','f suave entre labios'],['へ','he','h+e'],['ほ','ho','h+o'],
         ['ば','ba','は+゛'],['び','bi','ひ+゛'],['ぶ','bu','ふ+゛'],['べ','be','へ+゛'],['ぼ','bo','ほ+゛'],
         ['ぱ','pa','は+゜'],['ぴ','pi','ひ+゜'],['ぷ','pu','ふ+゜'],['ぺ','pe','へ+゜'],['ぽ','po','ほ+゜']
       ]),
-      puzzlePromptES: 'Escribe "taberu" (たべる = comer):',
-      puzzlePromptEN: 'Spell "taberu" (to eat):',
+      puzzlePromptES: 'Escribe "taberu" (たべる = comer):', puzzlePromptEN: 'Spell "taberu":',
       puzzleAnswer: ['た','べ','る'], puzzleDistractors: ['は','に','の']
     },
     {
-      id: 'h7', isScript: true, title: 'H7. Filas M, Y, W y N (ま–ん)', tag: 'Hiragana 7/7',
-      stage1Label: 'Etapa 1 • Cierre de Hiragana (46 + 25 dakuten)', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Escribe una Palabra',
-      ruleES: '¡Últimas letras de Hiragana! Filas M, Y, W y ん (n). Completaste los 46 hiragana básicos y los 25 dakuten/handakuten.',
-      ruleEN: 'Final Hiragana rows: M, Y, W, and N.',
+      id: 'h7', isScript: true, title: 'H7. Filas M, Y, W, N y Sonidos Especiales (ま–ん)', tag: 'Hiragana 7/7',
+      stage1Label: 'Etapa 1 • Cierre de Hiragana + Vocales Largas, っ y きゃ/しゅ/ちょ', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Escribe una Palabra',
+      ruleES: 'Últimas letras de Hiragana (M, Y, W, ん) + las 3 reglas de ritmo: vocales largas (おう/えい), pausa っ chiquita y combinados (きゃ・しゅ・ちょ).',
+      ruleEN: 'Final Hiragana rows plus long vowels, small っ, and combined sounds.',
       chunks: mkKana([
         ['ま','ma','m+a'],['み','mi','m+i'],['む','mu','m+u'],['め','me','m+e'],['も','mo','m+o'],
         ['や','ya','y+a'],['ゆ','yu','y+u'],['よ','yo','y+o'],
-        ['わ','wa','w+a'],['を','o','partícula de objeto (suena "o")'],['ん','n','n final']
+        ['わ','wa','w+a'],['を','o','solo partícula de objeto (suena "o")'],['ん','n','n final (1 mora)']
       ]),
-      puzzlePromptES: 'Escribe "watashi" (わたし = yo):',
-      puzzlePromptEN: 'Spell "watashi" (I):',
+      puzzlePromptES: 'Escribe "watashi" (わたし = yo):', puzzlePromptEN: 'Spell "watashi":',
       puzzleAnswer: ['わ','た','し'], puzzleDistractors: ['ま','も','ん']
     },
     {
@@ -194,8 +399,7 @@
         ['カ','ka','ka'],['キ','ki','ki'],['ク','ku','ku'],['ケ','ke','ke'],['コ','ko','ko'],
         ['サ','sa','sa'],['シ','shi','shi (mira arriba)'],['ス','su','su'],['セ','se','se'],['ソ','so','so']
       ], 'object'),
-      puzzlePromptES: 'Escribe "aisu" (アイス = helado/frío):',
-      puzzlePromptEN: 'Spell "aisu" (iced):',
+      puzzlePromptES: 'Escribe "aisu" (アイス = helado/frío):', puzzlePromptEN: 'Spell "aisu":',
       puzzleAnswer: ['ア','イ','ス'], puzzleDistractors: ['カ','コ','シ']
     },
     {
@@ -208,8 +412,7 @@
         ['ナ','na','na'],['ニ','ni','ni'],['ヌ','nu','nu'],['ネ','ne','ne'],['ノ','no','no'],
         ['ハ','ha','ha'],['ヒ','hi','hi'],['フ','fu','fu'],['ヘ','he','he'],['ホ','ho','ho'],['フェ','fe','フ+ェ']
       ], 'object'),
-      puzzlePromptES: 'Escribe "takosu" (タコス = tacos):',
-      puzzlePromptEN: 'Spell "takosu" (tacos):',
+      puzzlePromptES: 'Escribe "takosu" (タコス = tacos):', puzzlePromptEN: 'Spell "takosu":',
       puzzleAnswer: ['タ','コ','ス'], puzzleDistractors: ['テ','ト','ホ']
     },
     {
@@ -221,16 +424,15 @@
         ['マ','ma','ma'],['ミ','mi','mi'],['ム','mu','mu'],['メ','me','me'],['モ','mo','mo'],
         ['ヤ','ya','ya'],['ユ','yu','yu'],['ヨ','yo','yo'],
         ['ラ','ra','ra'],['リ','ri','ri'],['ル','ru','ru'],['レ','re','re'],['ロ','ro','ro'],
-        ['ワ','wa','wa'],['ヲ','o','wo/o'],['ン','n','n final'],['ー','—','alarga vocal']
+        ['ワ','wa','wa'],['ヲ','o','wo/o'],['ン','n','n final'],['ー','—','alarga vocal 1 mora']
       ], 'object'),
-      puzzlePromptES: 'Escribe "ramen" (ラーメン):',
-      puzzlePromptEN: 'Spell "rāmen":',
+      puzzlePromptES: 'Escribe "ramen" (ラーメン):', puzzlePromptEN: 'Spell "rāmen":',
       puzzleAnswer: ['ラ','ー','メ','ン'], puzzleDistractors: ['マ','レ','ロ']
     },
     {
       id: 'k4', isScript: true, title: 'K4. Katakana Dakuten (ガ–ポ)', tag: 'Katakana 4/4',
       stage1Label: 'Etapa 1 • Cierre de Katakana (46 + 25 dakuten)', stage2Label: 'Etapa 2 • Escucha y Repite (G, Z, D, B, P)', stage3Label: 'Etapa 3 • Lee Katakana con Dakuten',
-      ruleES: 'Comillas (゛) convierte K→G, S→Z, T→D, H→B; y circulito (゜) convierte H→P. ¡Dominas todo Katakana!',
+      ruleES: 'Dakuten (゛) convierte K→G, S→Z, T→D, H→B; handakuten (゜) convierte H→P. ¡Dominas todo Katakana!',
       ruleEN: 'All 25 Katakana dakuten/handakuten.',
       chunks: mkKana([
         ['ガ','ga','カ+゛'],['ギ','gi','キ+゛'],['グ','gu','ク+゛'],['ゲ','ge','ケ+゛'],['ゴ','go','コ+゛'],
@@ -239,46 +441,44 @@
         ['バ','ba','ハ+゛'],['ビ','bi','ヒ+゛'],['ブ','bu','フ+゛'],['ベ','be','ヘ+゛'],['ボ','bo','ホ+゛'],
         ['パ','pa','ハ+゜'],['ピ','pi','ヒ+゜'],['プ','pu','フ+゜'],['ペ','pe','ヘ+゜'],['ポ','po','ホ+゜']
       ], 'object'),
-      puzzlePromptES: 'Escribe "terebi" (テレビ = televisión):',
-      puzzlePromptEN: 'Spell "terebi" (television):',
+      puzzlePromptES: 'Escribe "terebi" (テレビ = televisión):', puzzlePromptEN: 'Spell "terebi":',
       puzzleAnswer: ['テ','レ','ビ'], puzzleDistractors: ['ピ','ペ','デ']
     },
     {
       id: 'u3', title: '3. Fórmula Inglés → Katakana', tag: 'Katakana Aplicado',
       stage1Label: 'Etapa 1 • Fórmula de 4 Reglas (60s)', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Reconocimiento Katakana',
-      ruleES: 'Usa estas 4 reglas para decodificar miles de palabras: 1) Sin consonantes solas (añade u/o), 2) L→R, 3) V→B, 4) Finales mudos ganan u/o.',
+      ruleES: 'Usa estas 4 reglas para decodificar miles de préstamos: 1) Sin consonantes solas (añade u/o), 2) L→R, 3) V→B, 4) Finales mudos ganan u/o.',
       ruleEN: '4 rules unlock Katakana loanwords.',
       chunks: [
         { jp: 'スマホ', romaji: 'sumaho', role: 'object', noteES: 'Smartphone → su-ma-ho', noteEN: 'Smartphone' },
         { jp: 'テレビ', romaji: 'terebi', role: 'object', noteES: 'Television → te-re-bi', noteEN: 'Television' },
         { jp: 'タコス', romaji: 'takosu', role: 'topic', noteES: 'Tacos → ta-ko-su', noteEN: 'Tacos' }
       ],
-      puzzlePromptES: 'Selecciona en orden: "Tacos" + "Smartphone"',
-      puzzlePromptEN: 'Select in order: "Tacos" + "Smartphone"',
+      puzzlePromptES: 'Selecciona en orden: "Tacos" + "Smartphone"', puzzlePromptEN: 'Select in order:',
       puzzleAnswer: ['タコス','スマホ'], puzzleDistractors: ['テレビ']
     },
     {
       id: 'm1_g1', title: 'M1-1. Presentación: A は B です', tag: 'Gramática 1',
-      stage1Label: 'Etapa 1 • Estructura Base (60s)', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Arma la Oración',
-      ruleES: 'Para decir "A es B", pon de quién hablas seguido de は (se escribe ha, pero suena "wa") y cierra con です (es/soy, forma respetuosa).',
-      ruleEN: 'Say "A is B" with は (read "wa") and polite です.',
+      stage1Label: 'Etapa 1 • Estructura Base y Postposiciones', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Arma la Oración',
+      ruleES: 'Presenta un tema con は (se escribe ha, suena "wa" como partícula) y cierra con です (suena casi "des" por vocal muda).',
+      ruleEN: 'Say "A is B" with は (wa) and polite です.',
       chunks: [
         { jp: 'わたし', romaji: 'watashi', role: 'topic', noteES: 'Yo', noteEN: 'I' },
-        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Se escribe ha, suena "wa"', noteEN: 'Topic (wa)' },
-        { jp: 'がくせい', romaji: 'gakusei', role: 'object', noteES: 'Estudiante', noteEN: 'Student' },
-        { jp: 'です', romaji: 'desu', role: 'verb', noteES: 'Soy / Es', noteEN: 'Am / Is' }
+        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Partícula de tema (suena "wa")', noteEN: 'Topic (wa)' },
+        { jp: 'がくせい', romaji: 'gakusei', role: 'object', noteES: 'Estudiante (えい = vocal larga)', noteEN: 'Student' },
+        { jp: 'です', romaji: 'desu', role: 'verb', noteES: 'Soy / Es (cortés; う casi muda)', noteEN: 'Am / Is' }
       ],
       puzzlePromptES: 'Arma: "Yo soy estudiante"', puzzlePromptEN: 'Build: "I am a student"',
       puzzleAnswer: ['わたし','は','がくせい','です'], puzzleDistractors: ['せんせい']
     },
     {
       id: 'm1_g2', title: 'M1-2. Negación: じゃありません', tag: 'Gramática 2',
-      stage1Label: 'Etapa 1 • Cómo Negar (60s)', stage2Label: 'Etapa 2 • Escucha y Repite (Kana por Kana)', stage3Label: 'Etapa 3 • Arma la Negación',
+      stage1Label: 'Etapa 1 • Cómo Negar (60s)', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Arma la Negación',
       ruleES: 'Para decir "no soy / no es", reemplaza です por じゃありません (ja + a + ri + ma + se + n).',
       ruleEN: 'Replace です with じゃありません.',
       chunks: [
         { jp: 'わたし', romaji: 'watashi', role: 'topic', noteES: 'Yo', noteEN: 'I' },
-        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Suena "wa"', noteEN: 'Topic' },
+        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Tema ("wa")', noteEN: 'Topic' },
         { jp: 'せんせい', romaji: 'sensei', role: 'object', noteES: 'Profesor', noteEN: 'Teacher' },
         { jp: 'じゃ', romaji: 'ja', role: 'verb', noteES: 'ja', noteEN: 'ja' },
         { jp: 'あ', romaji: 'a', role: 'verb', noteES: 'a', noteEN: 'a' },
@@ -292,15 +492,15 @@
     },
     {
       id: 'u4', title: '4. El Verbo Va Al Final y は / を', tag: 'Gramática 3',
-      stage1Label: 'Etapa 1 • Regla de Oro (60s)', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Arma la Oración',
-      ruleES: 'El verbo va SIEMPRE al final: "Yo [は] tacos [を] como". Trampas: は suena "wa", y を suena "o". Verbo: たべる → たべます.',
-      ruleEN: 'Verb always goes last. は="wa", を="o". たべる → たべます.',
+      stage1Label: 'Etapa 1 • Regla de Oro (SOV) y Forma Cortés', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Arma la Oración',
+      ruleES: 'El verbo va SIEMPRE al final: Tema [は] Objeto [を] Verbo. Forma diccionario たべる → forma cortés たべます.',
+      ruleEN: 'Verb always goes last. たべる → たべます.',
       chunks: [
         { jp: 'わたし', romaji: 'watashi', role: 'topic', noteES: 'Yo', noteEN: 'I' },
-        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Suena "wa"', noteEN: 'Topic' },
+        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Tema ("wa")', noteEN: 'Topic' },
         { jp: 'タコス', romaji: 'takosu', role: 'object', noteES: 'Tacos', noteEN: 'Tacos' },
-        { jp: 'を', romaji: 'o', role: 'particle', noteES: 'Suena "o"', noteEN: 'Object' },
-        { jp: 'たべます', romaji: 'tabemasu', role: 'verb', noteES: 'De たべる → たべます', noteEN: 'Eat' }
+        { jp: 'を', romaji: 'o', role: 'particle', noteES: 'Objeto directo (suena "o")', noteEN: 'Object' },
+        { jp: 'たべます', romaji: 'tabemasu', role: 'verb', noteES: 'De たべる → たべます (cortés)', noteEN: 'Eat' }
       ],
       puzzlePromptES: 'Arma poniendo el verbo al final: "Yo como tacos"', puzzlePromptEN: 'Build: "I eat tacos"',
       puzzleAnswer: ['わたし','は','タコス','を','たべます'], puzzleDistractors: ['です','スマホ']
@@ -312,11 +512,11 @@
       ruleEN: 'Use に for static location and で for actions.',
       chunks: [
         { jp: 'わたし', romaji: 'watashi', role: 'topic', noteES: 'Yo', noteEN: 'I' },
-        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Suena "wa"', noteEN: 'Topic' },
-        { jp: 'カフェ', romaji: 'kafe', role: 'topic', noteES: 'Cafetería', noteEN: 'Cafe' },
+        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Tema ("wa")', noteEN: 'Topic' },
+        { jp: 'カフェ', romaji: 'kafe', role: 'place', noteES: 'Cafetería (lugar)', noteEN: 'Cafe' },
         { jp: 'で', romaji: 'de', role: 'particle', noteES: 'En (acción)', noteEN: 'At' },
         { jp: 'コーヒー', romaji: 'kōhī', role: 'object', noteES: 'Café', noteEN: 'Coffee' },
-        { jp: 'を', romaji: 'o', role: 'particle', noteES: 'Suena "o"', noteEN: 'Object' },
+        { jp: 'を', romaji: 'o', role: 'particle', noteES: 'Objeto ("o")', noteEN: 'Object' },
         { jp: 'のみます', romaji: 'nomimasu', role: 'verb', noteES: 'De のむ → のみます', noteEN: 'Drink' }
       ],
       puzzlePromptES: 'Arma: "Yo tomo café en la cafetería"', puzzlePromptEN: 'Build: "I drink coffee at the cafe"',
@@ -325,12 +525,12 @@
     {
       id: 'u6', title: '6. Adjetivos -i y この vs これ', tag: 'Gramática 5',
       stage1Label: 'Etapa 1 • Adjetivos -i (60s)', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Arma la Oración',
-      ruleES: 'Los adjetivos en -i (たかい = caro) se niegan con くない (たかくない). この va antes de un sustantivo; これ va solo.',
+      ruleES: 'Los adjetivos en -i (たかい = caro) se niegan cambiando い → くない (たかくない). この va antes de un sustantivo; これ va solo.',
       ruleEN: 'i-adjectives negate with -kunai. この + noun vs これ alone.',
       chunks: [
         { jp: 'この', romaji: 'kono', role: 'topic', noteES: 'Este (+ sustantivo)', noteEN: 'This (+ noun)' },
         { jp: 'ラーメン', romaji: 'rāmen', role: 'topic', noteES: 'Ramen', noteEN: 'Ramen' },
-        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Suena "wa"', noteEN: 'Topic' },
+        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Tema ("wa")', noteEN: 'Topic' },
         { jp: 'たかくない', romaji: 'takakunai', role: 'verb', noteES: 'De たかい → たかくない', noteEN: 'Not expensive' }
       ],
       puzzlePromptES: 'Arma: "Este ramen no es caro"', puzzlePromptEN: 'Build: "This ramen is not expensive"',
@@ -339,14 +539,14 @@
     {
       id: 'u7', title: '7. Pedir con ください y Contador つ', tag: 'Gramática 6',
       stage1Label: 'Etapa 1 • Cómo Pedir (60s)', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Arma el Pedido',
-      ruleES: 'Pide con ください (ku-da-sa-i). Contador general つ: 1 = ひとつ, 2 = ふたつ (irregular de に).',
+      ruleES: 'Pide con ください. Contador general つ: 1 = ひとつ, 2 = ふたつ.',
       ruleEN: 'Order with ください. 1=ひとつ, 2=ふたつ.',
       chunks: [
         { jp: 'わたし', romaji: 'watashi', role: 'topic', noteES: 'Yo', noteEN: 'I' },
-        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Suena "wa"', noteEN: 'Topic' },
+        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Tema ("wa")', noteEN: 'Topic' },
         { jp: 'コーヒー', romaji: 'kōhī', role: 'object', noteES: 'Café', noteEN: 'Coffee' },
-        { jp: 'を', romaji: 'o', role: 'particle', noteES: 'Suena "o"', noteEN: 'Object' },
-        { jp: 'ふたつ', romaji: 'futatsu', role: 'topic', noteES: 'Dos cosas', noteEN: 'Two' },
+        { jp: 'を', romaji: 'o', role: 'particle', noteES: 'Objeto ("o")', noteEN: 'Object' },
+        { jp: 'ふたつ', romaji: 'futatsu', role: 'place', noteES: 'Dos cosas', noteEN: 'Two' },
         { jp: 'ください', romaji: 'kudasai', role: 'verb', noteES: 'Por favor deme', noteEN: 'Please' }
       ],
       puzzlePromptES: 'Pide: "Yo quiero dos cafés, por favor"', puzzlePromptEN: 'Order: "Two coffees, please"',
@@ -355,11 +555,11 @@
     {
       id: 'u8', title: '8. Omisión del Sujeto y に (Destino)', tag: 'Gramática 7',
       stage1Label: 'Etapa 1 • Omisión y Destino (60s)', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Arma la Oración',
-      ruleES: 'Omite わたし cuando es obvio. Aquí に marca DESTINO ("hacia"), distinto al に estático de la Lección 5. Verbo: いく → いきます.',
+      ruleES: 'Omite わたし cuando es obvio. Aquí に marca DESTINO ("hacia"). Verbo: いく → いきます.',
       ruleEN: 'Drop obvious subjects. に marks destination. いく → いきます.',
       chunks: [
-        { jp: 'あした', romaji: 'ashita', role: 'topic', noteES: 'Mañana', noteEN: 'Tomorrow' },
-        { jp: 'とうきょう', romaji: 'Tōkyō', role: 'object', noteES: 'Tokio', noteEN: 'Tokyo' },
+        { jp: 'あした', romaji: 'ashita', role: 'place', noteES: 'Mañana', noteEN: 'Tomorrow' },
+        { jp: 'とうきょう', romaji: 'Tōkyō', role: 'place', noteES: 'Tokio (vocales largas おう)', noteEN: 'Tokyo' },
         { jp: 'に', romaji: 'ni', role: 'particle', noteES: 'Hacia (destino)', noteEN: 'To' },
         { jp: 'いきます', romaji: 'ikimasu', role: 'verb', noteES: 'De いく → いきます', noteEN: 'Go' }
       ],
@@ -373,8 +573,8 @@
       ruleEN: 'Add か at the end of a polite sentence to ask a question.',
       chunks: [
         { jp: 'これ', romaji: 'kore', role: 'topic', noteES: 'Esto', noteEN: 'This' },
-        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Suena "wa"', noteEN: 'Topic' },
-        { jp: 'ひゃくえん', romaji: 'hyakuen', role: 'object', noteES: '100 yenes', noteEN: '100 yen' },
+        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Tema ("wa")', noteEN: 'Topic' },
+        { jp: 'ひゃくえん', romaji: 'hyakuen', role: 'object', noteES: '100 yenes (ひゃ = 1 mora)', noteEN: '100 yen' },
         { jp: 'です', romaji: 'desu', role: 'verb', noteES: 'Es', noteEN: 'Is' },
         { jp: 'か', romaji: 'ka', role: 'particle', noteES: 'Pregunta', noteEN: 'Question' }
       ],
@@ -385,10 +585,10 @@
       id: 'm1_g4', title: 'M1-4. Posesión con の', tag: 'Gramática 9',
       stage1Label: 'Etapa 1 • Partícula の (60s)', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Arma la Oración',
       ruleES: 'の conecta [Dueño] の [Objeto]. Así, わたし の ほん significa "mi libro".',
-      ruleEN: 'の connects [Owner] の [Item]: わたし の ほん = "my book".',
+      ruleEN: 'の connects [Owner] の [Item].',
       chunks: [
         { jp: 'これ', romaji: 'kore', role: 'topic', noteES: 'Esto', noteEN: 'This' },
-        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Suena "wa"', noteEN: 'Topic' },
+        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Tema ("wa")', noteEN: 'Topic' },
         { jp: 'わたし', romaji: 'watashi', role: 'object', noteES: 'Yo (dueño)', noteEN: 'My' },
         { jp: 'の', romaji: 'no', role: 'particle', noteES: 'Posesión', noteEN: 'Of' },
         { jp: 'ほん', romaji: 'hon', role: 'object', noteES: 'Libro', noteEN: 'Book' },
@@ -400,11 +600,11 @@
     {
       id: 'm1_g5', title: 'M1-5. Demostrativos: これ・それ・あれ', tag: 'Gramática 10',
       stage1Label: 'Etapa 1 • Distancias (60s)', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Arma la Oración',
-      ruleES: 'これ (esto), それ (eso), あれ (aquello). これ va solo; この va antes de un sustantivo.',
+      ruleES: 'これ (esto), それ (eso), あれ (aquello). Van solos, sin sustantivo inmediatamente después.',
       ruleEN: 'これ (this), それ (that), あれ (that over there).',
       chunks: [
         { jp: 'あれ', romaji: 'are', role: 'topic', noteES: 'Aquello', noteEN: 'That over there' },
-        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Suena "wa"', noteEN: 'Topic' },
+        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Tema ("wa")', noteEN: 'Topic' },
         { jp: 'えき', romaji: 'eki', role: 'object', noteES: 'Estación', noteEN: 'Station' },
         { jp: 'です', romaji: 'desu', role: 'verb', noteES: 'Es', noteEN: 'Is' }
       ],
@@ -418,7 +618,7 @@
       ruleEN: 'も means "also" and replaces は or を.',
       chunks: [
         { jp: 'わたし', romaji: 'watashi', role: 'topic', noteES: 'Yo', noteEN: 'I' },
-        { jp: 'も', romaji: 'mo', role: 'particle', noteES: 'También', noteEN: 'Also' },
+        { jp: 'も', romaji: 'mo', role: 'particle', noteES: 'También (reemplaza は/を)', noteEN: 'Also' },
         { jp: 'メキシコじん', romaji: 'Mekishikojin', role: 'object', noteES: 'Mexicano/a', noteEN: 'Mexican' },
         { jp: 'です', romaji: 'desu', role: 'verb', noteES: 'Soy', noteEN: 'Am' }
       ],
@@ -427,12 +627,12 @@
     },
     {
       id: 'm1_g7', title: 'M1-7. Partícula が y Gustos (すき)', tag: 'Gramática 12',
-      stage1Label: 'Etapa 1 • が y Adjetivos-na (60s)', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Arma la Oración',
-      ruleES: 'が señala el objetivo de un sentimiento. すき (gustar) es adjetivo-na y usa が, nunca を.',
+      stage1Label: 'Etapa 1 • は vs が (Principiante) y すき', stage2Label: 'Etapa 2 • Escucha y Repite', stage3Label: 'Etapa 3 • Arma la Oración',
+      ruleES: 'は marca el tema ("en cuanto a mí"); が marca el objetivo de un gusto. すき es adjetivo-na y siempre usa が.',
       ruleEN: 'が marks the target of すき (na-adjective).',
       chunks: [
-        { jp: 'わたし', romaji: 'watashi', role: 'topic', noteES: 'A mí', noteEN: 'I' },
-        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Suena "wa"', noteEN: 'Topic' },
+        { jp: 'わたし', romaji: 'watashi', role: 'topic', noteES: 'A mí (tema)', noteEN: 'I' },
+        { jp: 'は', romaji: 'wa', role: 'particle', noteES: 'Tema ("wa")', noteEN: 'Topic' },
         { jp: 'すし', romaji: 'sushi', role: 'object', noteES: 'Sushi', noteEN: 'Sushi' },
         { jp: 'が', romaji: 'ga', role: 'particle', noteES: 'Marca lo que gusta', noteEN: 'Target' },
         { jp: 'すき です', romaji: 'suki desu', role: 'verb', noteES: 'Me gusta', noteEN: 'Like' }
@@ -446,8 +646,8 @@
       ruleES: 'Lugar lleva に; lo que existe lleva が. Usa あります para objetos/lugares e います para personas/animales.',
       ruleEN: 'Location takes に; item takes が. あります (non-living) vs います (living).',
       chunks: [
-        { jp: 'こうえん', romaji: 'kōen', role: 'topic', noteES: 'Parque', noteEN: 'Park' },
-        { jp: 'に', romaji: 'ni', role: 'particle', noteES: 'En', noteEN: 'In' },
+        { jp: 'こうえん', romaji: 'kōen', role: 'place', noteES: 'Parque', noteEN: 'Park' },
+        { jp: 'に', romaji: 'ni', role: 'particle', noteES: 'En (ubicación estática)', noteEN: 'In' },
         { jp: 'こども', romaji: 'kodomo', role: 'object', noteES: 'Niño(s)', noteEN: 'Child(ren)' },
         { jp: 'が', romaji: 'ga', role: 'particle', noteES: 'Sujeto', noteEN: 'Subject' },
         { jp: 'います', romaji: 'imasu', role: 'verb', noteES: 'Hay (seres vivos)', noteEN: 'Exist (living)' }
@@ -482,16 +682,312 @@
 
   sixMonthOutline.length = 0;
   sixMonthOutline.push(
-    { label: 'Mes 1 • Semanas 1–4 (ACTIVO)', title: 'Hiragana, Katakana, Bases N5 y 8 Kanji', detail: '46+25 Hiragana • 46+25 Katakana • 13 gramática • 8 Kanji • 2 historias i+1', minH: 0, maxH: 30 },
-    { label: 'Mes 2 • Semanas 5–8 (Próximamente)', title: 'Verbos, Tiempo y Rutina (El Verbo Va Al Final)', detail: 'Próxima carga: verbos -masu, horas, rutina diaria y +10 kanji N5', minH: 30, maxH: 65 },
-    { label: 'Mes 3 • Semanas 9–12 (Próximamente)', title: 'Adjetivos, Pasado y Forma -te', detail: 'Próxima carga: pasado, forma -te y nuevas historias i+1', minH: 65, maxH: 110 },
-    { label: 'Mes 4 • Semanas 13–16 (Próximamente)', title: 'Peticiones, Permisos y Planes', detail: 'Próxima carga: permisos, planes y kanji N5', minH: 110, maxH: 165 },
-    { label: 'Mes 5 • Semanas 17–20 (Próximamente)', title: 'Comparaciones y Opiniones', detail: 'Próxima carga: comparaciones, opiniones y lectura guiada', minH: 165, maxH: 225 },
-    { label: 'Mes 6 • Semanas 21–24 (Próximamente)', title: 'Integración JLPT N5', detail: 'Próxima carga: repaso integral y simulacro N5', minH: 225, maxH: 9999 }
+    { label: 'Mes 1 • Semanas 1–4 (ACTIVO)', title: 'Sonidos + Frases Básicas', detail: 'Hiragana, Katakana, partículas base y 8 Kanji.', minH: 0, maxH: 30 },
+    { label: 'Mes 2 • Semanas 5–8 (Próximamente)', title: 'Verbos + Pasado + Tiempo', detail: 'Preguntas, 10 verbos diarios, pasado, horas y 10 Kanji.', minH: 30, maxH: 65 },
+    { label: 'Mes 3 • Semanas 9–12 (Próximamente)', title: 'Adjetivos y Forma -te', detail: 'Descripciones completas y conectar acciones.', minH: 65, maxH: 110 },
+    { label: 'Mes 4 • Semanas 13–16 (Próximamente)', title: 'Peticiones, Permisos y Planes', detail: 'Pedir favores, reglas y hablar del futuro.', minH: 110, maxH: 165 },
+    { label: 'Mes 5 • Semanas 17–20 (Próximamente)', title: 'Comparaciones y Opiniones', detail: 'Expresar preferencias, razones y experiencias.', minH: 165, maxH: 225 },
+    { label: 'Mes 6 • Semanas 21–24 (Próximamente)', title: 'Integración JLPT N5', detail: 'Lectura fluida y consolidación completa N5.', minH: 225, maxH: 9999 }
   );
 
   /* =========================================================
-     IMMEDIATE SCRIPT SRS CARDS (UNLOCK FROM LESSON 1)
+     5. PART B: 3-PART "MINI-CLASE" THEORY BLOCKS + REAL SOURCES
+     Sources audited against:
+     - Genki I (Banno et al., 3rd ed.)
+     - Tae Kim's Guide to Learning Japanese
+     - A Dictionary of Basic Japanese Grammar (Makino & Tsutsui)
+     - Japanese for Busy People (AJALT)
+     - NHK Easy Japanese (NHK World-Japan)
+  ========================================================= */
+  function buildMiniClase({ badge, idea, formula, trap, extraHtml = '', sources }) {
+    return `
+      <div id="lessonTheoryBox" class="card-alt" style="margin-bottom:14px;border-left:4px solid var(--teal);">
+        <span class="tag tag-teal">${badge}</span>
+        <div class="mini-clase-grid">
+          <div><strong>1. La Idea Clave:</strong> ${idea}</div>
+          <div class="mini-formula"><strong>2. Fórmula Visual:</strong> ${formula}</div>
+          <div><strong>3. ⚠️ Trampa Común:</strong> ${trap}</div>
+          ${extraHtml}
+        </div>
+        <div class="mini-fuentes"><strong>Fuentes:</strong> ${sources}</div>
+      </div>`;
+  }
+
+  function getTheoryBlockHtml(l) {
+    if (l.id === 'u0') {
+      return `
+        <div id="lessonTheoryBox" class="card-alt" style="margin-bottom:14px;border-left:4px solid var(--teal);">
+          <span class="tag tag-teal">Mini-Clase • Empieza aquí</span>
+          <div class="mini-clase-grid">
+            <div><strong>1. Las 3 escrituras (30s):</strong> <strong>Hiragana</strong> = sonidos nativos y gramática (preview: あ = a); <strong>Katakana</strong> = palabras extranjeras (preview: タコス = takosu); <strong>Kanji</strong> = significado (preview: 一 = uno).</div>
+            <div><strong>2. Sonidos con oídos de español:</strong> solo hay 5 vocales iguales al español (a, i, u, e, o). Una <em>mora</em> es 1 pulso de ritmo igual por letra; las vocales largas duran 2 pulsos y la っ chiquita es una pausa silenciosa de 1 pulso.</div>
+            <div class="mini-formula"><strong>Orden (preview):</strong> Español SVO (<em>Yo como tacos</em>) → Japonés SOV: ${sp.t('Watashi')} ${sp.p('wa')} ${sp.o('takosu')} ${sp.p('o')} ${sp.v('tabemasu')}</div>
+            <div><strong>3. Cómo usar la app (15 min/día):</strong> Tab 1 = Lecciones • Tab 2 = Historias y Diálogos • Tab 3 = Escritura • Tab 4 = Repaso SRS (repasar con horario vence a releer) • Tab 5 = Diccionario. Regla: <em>enseñar antes de evaluar</em>.</div>
+            <div><strong>4. ⚠️ 5 Trampas Comunes:</strong> は (partícula) = "wa", no "ja" • を (partícula) = "o", no "wo" • し = "shi", no "si" • vocal larga cambia el significado • っ chiquita es una pausa de 1 pulso, no una letra.</div>
+          </div>
+          <div style="margin-top:10px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+            <button class="btn btn-primary" onclick="runAudioTest('u0AudioTestOut')">🔊 Probar audio (あい)</button>
+            <span id="u0AudioTestOut" style="font-size:0.8rem;color:var(--muted);">Toca para confirmar que el audio japonés suena en tu dispositivo.</span>
+          </div>
+          <div class="mini-fuentes"><strong>Fuentes:</strong> Genki I (Intro &amp; L1, Banno et al.); NHK Easy Japanese; A Dictionary of Basic Japanese Grammar (Makino &amp; Tsutsui).</div>
+        </div>`;
+    }
+
+    const kanjiMeta = {
+      kj1: ['uno', 'Radical: 一 (línea horizontal)', 'On: いち / Kun: ひと(つ)', '一 = いち (1) • 一つ = ひとつ (una cosa)'],
+      kj2: ['dos', 'Radical: 二 (dos líneas)', 'On: に / Kun: ふた(つ)', '二 = に (2) • 二つ = ふたつ (dos cosas)'],
+      kj3: ['tres', 'Radical: 一 (tres líneas)', 'On: さん / Kun: みっ(つ)', '三 = さん (3) • 三つ = みっつ (tres cosas)'],
+      kj4: ['cien', 'Radical: 白 (blanco + línea arriba)', 'On: ひゃく / Kun: —', '百 = ひゃく (100) • 百円 = ひゃくえん (100 yenes)'],
+      kj5: ['yen / círculo', 'Radical: 冂 (marco exterior)', 'On: えん / Kun: まる(い)', '円 = えん (yen) • 百円 = ひゃくえん'],
+      kj6: ['libro / origen', 'Radical: 木 (árbol con raíz)', 'On: ほん / Kun: もと', '本 = ほん (nota: usa On’yomi aunque va solo)'],
+      kj7: ['sol / día', 'Radical: 日 (ventana al sol)', 'On: に・にち / Kun: ひ', '日本 = にほん (Japón)'],
+      kj8: ['persona', 'Radical: 人 (dos piernas)', 'On: じん / Kun: ひと', '人 = ひと (solo) vs メキシコ人 = じん (compuesto)'],
+      m2_kj1: ['cuatro', 'Radical: 囗 (caja)', 'On: し / Kun: よん・よ', '四 = よん • 四時 = よじ (las 4:00)'],
+      m2_kj2: ['cinco', 'Radical: 二 (dos líneas)', 'On: ご / Kun: いつ(つ)', '五 = ご • 五分 = ごふん (5 min)'],
+      m2_kj3: ['seis', 'Radical: 八 (base abierta)', 'On: ろく / Kun: むっ(つ)', '六 = ろく • 六分 = ろっぷん (6 min)'],
+      m2_kj4: ['siete', 'Radical: 一 (cruce)', 'On: しち / Kun: なな', '七 = なな (solo) vs 七時 = しちじ (7:00)'],
+      m2_kj5: ['ocho', 'Radical: 八 (dos trazos)', 'On: はち / Kun: やっ(つ)', '八 = はち • 八分 = はっぷん (8 min)'],
+      m2_kj6: ['nueve', 'Radical: 乙 (gancho)', 'On: きゅう・く / Kun: ここの(つ)', '九 = きゅう vs 九時 = くじ (9:00)'],
+      m2_kj7: ['diez', 'Radical: 十 (cruz)', 'On: じゅう / Kun: とお', '十 = じゅう • 十分 = じゅっぷん (10 min)'],
+      m2_kj8: ['hora / tiempo', 'Radical: 日 (sol) + 寺', 'On: じ / Kun: とき', '七時 = しちじ (7:00) • 九時 = くじ (9:00)'],
+      m2_kj9: ['minuto / parte', 'Radical: 八 + 刀 (dividir)', 'On: ふん・ぷん / Kun: わ(ける)', '五分 = ごふん • 十分 = じゅっぷん'],
+      m2_kj10: ['ahora', 'Radical: 人 (techo superior)', 'On: こん / Kun: いま', '今 = いま (ahora)']
+    };
+
+    if (kanjiMeta[l.id]) {
+      const [meaning, radical, readings, ex] = kanjiMeta[l.id];
+      const kj1Intro = l.id === 'kj1'
+        ? `<div class="card-alt" style="margin-top:6px;padding:8px;font-size:0.82rem;"><strong>¿Por qué un kanji tiene 2 lecturas?</strong> Al adoptar caracteres chinos, Japón conservó la lectura japonesa nativa (<strong>Kun'yomi</strong>) y la lectura china adaptada (<strong>On'yomi</strong>). <em>Regla práctica (simplificación):</em> Kun suele usarse cuando el kanji va solo (人 = ひと, 七 = なな) y On en compuestos (メキシコ人 = じん, 七時 = しちじ), aunque hay excepciones como 本 = ほん.</div>`
+        : '';
+      return buildMiniClase({
+        badge: 'Mini-Clase • Kanji',
+        idea: `Significado: <strong>${meaning}</strong>. ${radical}. Lecturas: ${readings}.`,
+        formula: `${ex} &nbsp;|&nbsp; Trazos: arriba → abajo, izquierda → derecha.`,
+        trap: 'Intentar memorizar todas las lecturas aisladas. Apréndelo dentro de palabras que ya conoces en hiragana.',
+        extraHtml: kj1Intro,
+        sources: "Genki I (Reading & Writing, Banno et al.); Tae Kim's Guide to Learning Japanese."
+      });
+    }
+
+    const kanaMini = {
+      u1: ['Las 5 vocales japonesas (あいうえお) son iguales al español mexicano y cada una dura 1 pulso exacto (1 mora).', 'あ (a) • い (i) • う (u relajada) • え (e) • お (o)', 'Redondear los labios en う (u) como en español o confundir あ con お.', 'Genki I (Intro); NHK Easy Japanese.'],
+      u2: ['La fila R (らりるれろ) es un solo toque suave de la lengua, como la "r" de "pero" o "caro" en español.', 'R suave + [a, i, u, e, o] → ら り る れ ろ', 'Vibrar la lengua como la "rr" de "perro".', 'Genki I (Intro); NHK Easy Japanese.'],
+      h3: ['Fila K (かきくけこ). Al agregar dakuten (゛), las cuerdas vocales vibran y K se vuelve G suave (igual que "casa" vs "gasa").', 'か (ka) + ゛ → が (ga)', 'Pronunciar が/ぎ/ぐ como "ja/ji" en vez de G suave.', 'Genki I (Intro); NHK Easy Japanese.'],
+      h4: ['Fila S (さしすせそ) y su pareja sonora con dakuten Z/J (ざじずぜぞ).', 'さ (sa) + ゛ → ざ (za) • し (shi) + ゛ → じ (ji)', 'Pronunciar し como "si": siempre es "shi" (すし = sushi).', 'Genki I (Intro); NHK Easy Japanese.'],
+      h5: ['Fila T (たちつてと) y dakuten D (だぢづでど). En japonés moderno ぢ suena igual que じ ("ji") y づ igual que ず ("zu").', 'た (ta) + ゛ → だ (da) • ち (chi) • つ (tsu)', 'Suavizar つ a "su": marca una "t" breve antes de la "s" (como "pi-zza").', 'Genki I (Intro); NHK Easy Japanese.'],
+      h6: ['Fila N (なにぬねの) y Fila H (はひふへほ). Dakuten (゛) sonoriza H→B; handakuten (゜) cambia H→P.', 'は (ha) → ば (ba) → ぱ (pa)', 'Usar "wa" dentro de palabras: は solo suena "wa" cuando es partícula; en はな (flor) suena "ha".', 'Genki I (Intro); NHK Easy Japanese.'],
+      h7: ['Cierre de Hiragana (M, Y, W, ん) + 3 reglas de ritmo: <strong>vocales largas</strong> (おう en とうきょう = Tōkyō, えい en せんせい; duplicar cambia el significado), <strong>っ chiquita</strong> (pausa de 1 pulso en がっこう, いっぷん, ろっぷん, じゅっぷん) y <strong>combinados</strong> (きゃ・しゅ・ちょ = 1 solo pulso en ひゃく, とうきょう, べんきょう, じゅう).', 'Vocal larga = 2 moras • っ = 1 pausa • きゃ/しゅ/ちょ = 1 mora', 'Leer とうきょう como "to-u-kyo-u" (son 2 vocales largas: Tō-kyō) o pronunciar を como "wo" (suena "o").', 'Genki I (Intro); NHK Easy Japanese.'],
+      k1: ['Katakana usa exactamente los mismos sonidos que Hiragana, pero con trazos rectos para palabras extranjeras.', '[Vocal Katakana] + ー = vocal larga (2 moras)', 'Confundir シ (shi, trazos hacia arriba) con ソ (so).', 'Genki I (Intro); NHK Easy Japanese.'],
+      k2: ['Filas T, N y H en Katakana; permite leer préstamos diarios como タコス y コーヒー.', 'フ + ェ → フェ (fe) en カフェ', 'Confundir ツ (tsu, trazos hacia abajo) con シ (shi).', 'Genki I (Intro); NHK Easy Japanese.'],
+      k3: ['Últimas letras básicas de Katakana (M, Y, R, W con ヲ y ン).', 'ラ + ー + メ + ン → ラーメン (rāmen)', 'Confundir ン (n) con ソ (so).', 'Genki I (Intro); NHK Easy Japanese.'],
+      k4: ['Dakuten (゛) y handakuten (゜) en Katakana siguen la misma regla de sonoridad que Hiragana.', 'ハ (ha) → バ (ba) → パ (pa)', 'Omitir el circulito ゜ en palabras como パン (pan).', 'Genki I (Intro); NHK Easy Japanese.'],
+      u3: ['El japonés adapta palabras extranjeras a sílabas (consonante+vocal), cambiando L→R y V→B.', 'Smartphone → ス・マ・ホ (スマホ) • Tacos → タ・コ・ス (タコス)', 'Leer el Katakana con pronunciación inglesa en vez de sílabas japonesas.', 'Japanese for Busy People (AJALT); NHK Easy Japanese.']
+    };
+
+    if (kanaMini[l.id]) {
+      const [idea, formula, trap, sources] = kanaMini[l.id];
+      return buildMiniClase({ badge: 'Mini-Clase • Sonidos y Escritura', idea, formula, trap, sources });
+    }
+
+    // Month 2 Verb Lessons (with 3-verb-types cheat sheet + 3-form table)
+    const verbTables = {
+      m2_g3: [
+        ['みる (ver • -ru)', 'みます', 'みません', 'みました'],
+        ['よむ (leer • -u)', 'よみます', 'よみません', 'よみました'],
+        ['かく (escribir • -u)', 'かきます', 'かきません', 'かきました'],
+        ['かう (comprar • -u)', 'かいます', 'かいません', 'かいました'],
+        ['きく (escuchar • -u)', 'ききます', 'ききません', 'ききました']
+      ],
+      m2_g4: [
+        ['おきる (despertar • -ru)', 'おきます', 'おきません', 'おきました'],
+        ['ねる (dormir • -ru)', 'ねます', 'ねません', 'ねました'],
+        ['かえる (volver • -u)', 'かえります', 'かえりません', 'かえりました'],
+        ['はなす (hablar • -u)', 'はなします', 'はなしません', 'はなしました'],
+        ['べんきょうする (estudiar • irreg.)', 'べんきょうします', 'べんきょうしません', 'べんきょうしました']
+      ],
+      m2_g5: [
+        ['のむ (tomar)', 'のみます', 'のみません', 'のみました'],
+        ['たべる (comer)', 'たべます', 'たべません', 'たべました']
+      ],
+      m2_g6: [
+        ['たべる (comer)', 'たべます', 'たべません', 'たべました'],
+        ['いく (ir)', 'いきます', 'いきません', 'いきました']
+      ],
+      m2_g7: [
+        ['いく (ir)', 'いきます', 'いきません', 'いきませんでした (pas. neg.)'],
+        ['たべる (comer)', 'たべます', 'たべません', 'たべませんでした (pas. neg.)']
+      ]
+    };
+
+    if (verbTables[l.id]) {
+      const verbCheat = (l.id === 'm2_g3' || l.id === 'm2_g4')
+        ? `<div class="card-alt" style="padding:7px;font-size:0.8rem;"><strong>Guía rápida de 3 tipos de verbos (Diccionario → Cortés):</strong> (1) <em>Verbos -ru</em>: quita る + ます (みる→みます); (2) <em>Verbos -u</em>: cambia la vocal final -u a -i + ます (のむ→のみます, かく→かきます; nota: かえる es tipo -u → かえります); (3) <em>Irregular する</em>: する→します (べんきょうする→べんきょうします).</div>`
+        : '';
+      const tableHtml = `
+        ${verbCheat}
+        <table style="width:100%;border-collapse:collapse;margin-top:4px;font-size:0.79rem;">
+          <thead><tr style="text-align:left;border-bottom:1px solid var(--border);"><th>Verbo</th><th>ます (Sí)</th><th>ません (No)</th><th>ました (Pasado)</th></tr></thead>
+          <tbody>${verbTables[l.id].map((r) => `<tr><td>${r[0]}</td><td class="jp">${r[1]}</td><td class="jp">${r[2]}</td><td class="jp">${r[3]}</td></tr>`).join('')}</tbody>
+        </table>`;
+      return buildMiniClase({
+        badge: 'Mini-Clase • Verbos (-masu)',
+        idea: 'En japonés la forma cortés <strong>〜ます</strong> es el estándar para principiantes porque es respetuosa en cualquier situación. Negación (<strong>〜ません</strong>) y pasado (<strong>〜ました</strong>) solo cambian la terminación sobre la misma raíz.',
+        formula: `${sp.t('[Tema]')} ${sp.p('は')} ${sp.o('[Objeto]')} ${sp.p('を')} ${sp.v('[Raíz] + ます / ません / ました')}`,
+        trap: 'Memorizar cada conjugación como palabra distinta, o tratar べんきょうする como verbo regular (siempre cambia する → します).',
+        extraHtml: tableHtml,
+        sources: "Genki I (L3–L4, Banno et al.); Tae Kim's Guide to Learning Japanese; Japanese for Busy People."
+      });
+    }
+
+    // Grammar Mini-Clases (with Separa la oración color-coded formulas)
+    const grammarMini = {
+      m1_g1: [
+        'En español usamos <em>pre</em>posiciones antes de la palabra ("en Tokio"); el japonés usa <strong>postposiciones (partículas)</strong> que van DESPUÉS para etiquetar su función. Además, en <strong>です</strong> la vocal う suele ensordecerse (suena casi "des").',
+        `${sp.t('[Tema]')} ${sp.p('は')} ${sp.o('[Sustantivo]')} ${sp.v('です')} &nbsp;→&nbsp; ${sp.t('わたし')} ${sp.p('は')} ${sp.o('がくせい')} ${sp.v('です')}`,
+        'Traducir は como "es" o pronunciarlo "ja": は solo marca el tema y suena "wa".',
+        'Genki I (L1); A Dictionary of Basic Japanese Grammar (Makino & Tsutsui, p. 16, 516).'
+      ],
+      m1_g2: [
+        'Para negar un sustantivo en forma cortés, reemplaza です por じゃありません al final de la oración.',
+        `${sp.t('[Tema]')} ${sp.p('は')} ${sp.o('[Sustantivo]')} ${sp.v('じゃありません')}`,
+        'Poner "no" al principio como en español: en japonés la negación va siempre al final.',
+        'Genki I (L1); Japanese for Busy People.'
+      ],
+      u4: [
+        'El verbo va siempre al final (SOV). Aprendemos primero la forma cortés <strong>〜ます</strong> (たべる → たべます; la う final casi no suena: "tabemas") porque sirve en toda conversación real.',
+        `${sp.t('[Tema]')} ${sp.p('は')} ${sp.o('[Objeto]')} ${sp.p('を')} ${sp.v('[Verbo-ます]')} &nbsp;→&nbsp; ${sp.t('わたし')} ${sp.p('は')} ${sp.o('タコス')} ${sp.p('を')} ${sp.v('たべます')}`,
+        'Colocar el verbo en medio como en español ("yo como tacos") o pronunciar を como "wo".',
+        "Genki I (L3); Tae Kim's Guide to Learning Japanese; Makino & Tsutsui (p. 347)."
+      ],
+      u5: [
+        'El español usa "en" para todo, pero el japonés separa dos etiquetas: <strong>に</strong> donde algo ESTÁ (estático) y <strong>で</strong> donde OCURRE una acción.',
+        `${sp.pl('[Lugar]')} ${sp.p('で')} ${sp.o('[Objeto]')} ${sp.p('を')} ${sp.v('[Verbo]')} &nbsp;→&nbsp; ${sp.pl('カフェ')} ${sp.p('で')} ${sp.o('コーヒー')} ${sp.p('を')} ${sp.v('のみます')}`,
+        'Usar に con acciones como comer o tomar (si hay acción en ese lugar, usa で).',
+        'Genki I (L3–L4); A Dictionary of Basic Japanese Grammar (Makino & Tsutsui, p. 105, 289).'
+      ],
+      u6: [
+        'Los adjetivos terminados en -i (たかい) se niegan cambiando la い final por くない. この siempre acompaña a un sustantivo; これ va solo.',
+        `${sp.t('この [Sustantivo]')} ${sp.p('は')} ${sp.v('[Adjetivo-くない]')} &nbsp;→&nbsp; ${sp.t('この ラーメン')} ${sp.p('は')} ${sp.v('たかくない')}`,
+        'Decir "これ ラーメン" en lugar de "この ラーメン".',
+        'Genki I (L2 & L5); Makino & Tsutsui.'
+      ],
+      u7: [
+        'ください pide algo con cortesía y cierra la frase. El contador つ sirve para contar objetos generales (1 = ひとつ, 2 = ふたつ).',
+        `${sp.o('[Objeto]')} ${sp.p('を')} ${sp.pl('[Cantidad]')} ${sp.v('ください')} &nbsp;→&nbsp; ${sp.o('コーヒー')} ${sp.p('を')} ${sp.pl('ふたつ')} ${sp.v('ください')}`,
+        'Poner el número antes de を sin contador (en japonés la cantidad suele ir después de を).',
+        'Genki I (L2); Japanese for Busy People.'
+      ],
+      u8: [
+        'Cuando el sujeto ("yo") es obvio por contexto, el japonés lo omite. Aquí <strong>に</strong> marca el destino del movimiento ("hacia").',
+        `${sp.pl('[Tiempo]')} ${sp.pl('[Destino]')} ${sp.p('に')} ${sp.v('いきます')} &nbsp;→&nbsp; ${sp.pl('あした')} ${sp.pl('とうきょう')} ${sp.p('に')} ${sp.v('いきます')}`,
+        'Poner に antes del lugar ("に とうきょう"): recuerda que las partículas siempre van DESPUÉS.',
+        'Genki I (L3); A Dictionary of Basic Japanese Grammar (Makino & Tsutsui, p. 295).'
+      ],
+      m1_g3: [
+        'La partícula か al final convierte cualquier afirmación cortés en pregunta, sin cambiar el orden de las palabras.',
+        `${sp.t('[Tema]')} ${sp.p('は')} ${sp.o('[Dato]')} ${sp.v('です')} ${sp.p('か')}`,
+        'Cambiar el orden de la frase como en inglés o agregar signo "¿" al inicio.',
+        'Genki I (L1); NHK Easy Japanese.'
+      ],
+      m1_g4: [
+        'の une dos sustantivos: el primero posee o describe al segundo (al revés del "de" español).',
+        `${sp.o('[Dueño]')} ${sp.p('の')} ${sp.o('[Objeto]')} &nbsp;→&nbsp; ${sp.o('わたし')} ${sp.p('の')} ${sp.o('ほん')}`,
+        'Invertir el orden ("ほん の わたし" significaría "el yo del libro").',
+        'Genki I (L1); A Dictionary of Basic Japanese Grammar (Makino & Tsutsui, p. 312).'
+      ],
+      m1_g5: [
+        'Demostrativos por distancia: これ (cerca de mí), それ (cerca de ti), あれ (lejos de ambos).',
+        `${sp.t('[これ / それ / あれ]')} ${sp.p('は')} ${sp.o('[Sustantivo]')} ${sp.v('です')}`,
+        'Usar これ/それ/あれ justo antes de un sustantivo (para eso existen この/その/あの).',
+        'Genki I (L2); Japanese for Busy People.'
+      ],
+      m1_g6: [
+        'La partícula も significa "también" y REEMPLAZA completamente a は o を.',
+        `${sp.t('[Tema]')} ${sp.p('も')} ${sp.o('[Dato]')} ${sp.v('です')} &nbsp;→&nbsp; ${sp.t('わたし')} ${sp.p('も')} ${sp.o('メキシコじん')} ${sp.v('です')}`,
+        'Escribir "は も" o "を も" juntas: も siempre sustituye a は/を.',
+        'Genki I (L2); A Dictionary of Basic Japanese Grammar (Makino & Tsutsui, p. 247).'
+      ],
+      m1_g7: [
+        '<strong>は vs が (simplificación para principiantes):</strong> en una misma oración, <strong>は</strong> presenta de quién hablamos ("en cuanto a mí...") y <strong>が</strong> señala el objetivo del sentimiento. すき (gustar) es adjetivo-na y exige が.',
+        `${sp.t('わたし')} ${sp.p('は')} ${sp.o('すし')} ${sp.p('が')} ${sp.v('すき です')}`,
+        'Usar を con すき ("すし を すき"): con すき siempre se usa が.',
+        'Genki I (L5); A Dictionary of Basic Japanese Grammar (Makino & Tsutsui, p. 118, 426).'
+      ],
+      m1_g8: [
+        'Para decir "hay / está": el lugar lleva に y lo que existe lleva が. あります = objetos/lugares; います = personas/animales.',
+        `${sp.pl('[Lugar]')} ${sp.p('に')} ${sp.o('[Cosa/Persona]')} ${sp.p('が')} ${sp.v('あります / います')}`,
+        'Usar あります para personas o mascotas (seres vivos siempre usan います).',
+        'Genki I (L4); A Dictionary of Basic Japanese Grammar (Makino & Tsutsui, p. 73, 155).'
+      ],
+      m2_g1: [
+        'Las palabras interrogativas van en el mismo lugar que la respuesta. Usa <strong>なん</strong> antes de です o contadores (なんじ); usa <strong>なに</strong> en lo demás.',
+        `${sp.t('これ')} ${sp.p('は')} ${sp.o('[いくら / なん]')} ${sp.v('です')} ${sp.p('か')}`,
+        'Decir "なに です か": antes de です siempre cambia a なん です か.',
+        'Genki I (L2); A Dictionary of Basic Japanese Grammar (Makino & Tsutsui).'
+      ],
+      m2_g2: [
+        'どこ ("¿dónde?") respeta la misma regla del Mes 1: どこ に para ubicación estática vs どこ で donde ocurre una acción.',
+        `${sp.pl('どこ')} ${sp.p('[に / で]')} ${sp.v('[Verbo]')} ${sp.p('か')}`,
+        'Usar どこ に con verbos de acción como たべます (lo correcto es どこ で たべます か).',
+        'Genki I (L3–L4); Japanese for Busy People.'
+      ],
+      m2_g8: [
+        '<strong>に</strong> también marca horas exactas (a las 7 = しちじ に). Irregulares de hora: 4 = よじ, 7 = しちじ, 9 = くじ. ごろ = "alrededor de".',
+        `${sp.pl('[Hora]')} ${sp.p('に')} ${sp.v('[Verbo]')} &nbsp;→&nbsp; ${sp.pl('しちじ')} ${sp.p('に')} ${sp.v('おきます')}`,
+        'Decir "よんじ / ななじ / きゅうじ" o olvidar la diferencia entre las 3 caras de に (ver tabla abajo).',
+        'Genki I (L1, L3–L4); A Dictionary of Basic Japanese Grammar (Makino & Tsutsui, p. 289–302).',
+        `<table style="width:100%;border-collapse:collapse;margin-top:4px;font-size:0.78rem;">
+          <thead><tr style="text-align:left;border-bottom:1px solid var(--border);"><th>Las 3 caras de に</th><th>Uso</th><th>Ejemplo</th></tr></thead>
+          <tbody>
+            <tr><td>1. Lugar estático</td><td>Dónde está algo/alguien</td><td class="jp">カフェ に います</td></tr>
+            <tr><td>2. Destino</td><td>Hacia dónde vas</td><td class="jp">とうきょう に いきます</td></tr>
+            <tr><td>3. Hora exacta</td><td>A qué hora ocurre</td><td class="jp">しちじ に おきます</td></tr>
+          </tbody>
+        </table>`
+      ],
+      m2_g9: [
+        'Los días de la semana usan に cuando indican cuándo haces algo. Los minutos siguen el patrón ふん/ぷん con pausa っ en 1, 6, 8 y 10 (いっぷん, ろっぷん, はっぷん, じゅっぷん).',
+        `${sp.pl('[Día]')} ${sp.p('に')} ${sp.v('[Verbo]')} &nbsp;→&nbsp; ${sp.pl('げつようび')} ${sp.p('に')} ${sp.v('べんきょうします')}`,
+        'Pronunciar todos los minutos como "fun" (3=さんぷん, 4=よんぷん, 1/6/8/10 llevan っ + ぷん).',
+        'Genki I (L1 & L4); NHK Easy Japanese.'
+      ],
+      m2_g10: [
+        'から (desde) y まで (hasta) sirven para horarios y lugares. と tiene 2 usos: listar sustantivos ("y") o compañía ("con" una persona).',
+        `${sp.pl('[Persona]')} ${sp.p('と')} ${sp.pl('[Lugar]')} ${sp.p('に')} ${sp.v('いきます')} &nbsp;|&nbsp; ${sp.pl('くじ')} ${sp.p('から')} ${sp.pl('よじ')} ${sp.p('まで')}`,
+        'Usar と para unir dos verbos u oraciones (と solo une sustantivos o marca compañía).',
+        'Genki I (L4); A Dictionary of Basic Japanese Grammar (Makino & Tsutsui, p. 176, 473).'
+      ]
+    };
+
+    if (grammarMini[l.id]) {
+      const [idea, formula, trap, sources, extraHtml = ''] = grammarMini[l.id];
+      return buildMiniClase({ badge: 'Mini-Clase • Gramática', idea, formula, trap, extraHtml, sources });
+    }
+    return '';
+  }
+
+  /* =========================================================
+     6. "WHY" HINTS ON WRONG ANSWERS
+  ========================================================= */
+  function getWrongHint(l, step) {
+    if (step.hintES) return step.hintES;
+    if (l.id === 'u0') return 'Recuerda la Mini-Clase arriba: Katakana = extranjeras, 5 vocales iguales al español y orden SOV (verbo al final).';
+    if (step.audioOnly) return 'Escucha el audio otra vez sin mirar romaji y compáralo con las letras de Etapa 2.';
+    if (l.id.startsWith('kj') || l.id.startsWith('m2_kj')) return 'Revisa el significado y las lecturas en la Mini-Clase arriba.';
+    if (l.isScript) return 'Revisa cada sílaba en Etapa 2: cada kana representa 1 pulso fijo (1 mora).';
+    if (step.answer.includes('で') && step.distractors.includes('に')) return 'Recuerda: で marca dónde OCURRE una acción; に marca lugar estático, destino u hora exacta.';
+    if (step.answer.includes('に') && step.distractors.includes('で')) return 'Recuerda: に marca destino, ubicación estática u hora exacta; で es para acciones en un lugar.';
+    if (step.answer.includes('が') && step.distractors.includes('を')) return 'Recuerda: すき (gustar) y あります/います usan が, nunca を.';
+    if (step.answer.includes('も') && step.distractors.includes('は')) return 'Recuerda: も ("también") REEMPLAZA a は o を.';
+    if (step.answer.includes('います')) return 'Recuerda: います es para seres vivos; あります es para objetos/lugares.';
+    if (step.answer.includes('あります')) return 'Recuerda: あります es para objetos/lugares; います es para seres vivos.';
+    if (step.answer.includes('この')) return 'Recuerda: この va antes de un sustantivo; これ va solo.';
+    if (step.answer.includes('これ')) return 'Recuerda: これ va solo sin sustantivo después; この necesita un sustantivo.';
+    return 'Recuerda: las partículas van DESPUÉS de la palabra que etiquetan y el verbo va siempre al final.';
+  }
+
+  /* =========================================================
+     7. IMMEDIATE SCRIPT SRS CARDS (UNLOCK FROM LESSON 1)
   ========================================================= */
   const baseScriptSrs = [
     { id: 's_a', reqLesson: 'u1', jp: 'あ', romaji: 'a', es: 'Vocal "a" (Hiragana)' },
@@ -520,7 +1016,7 @@
   if (typeof saveLocal === 'function') saveLocal(false);
 
   /* =========================================================
-     SYNCHRONOUS 2 MONTH 1 STORIES
+     8. TAB 2 STORIES (2 M1 + 2 M2) + PART C.4 MONTHLY DIALOGUES
   ========================================================= */
   const mes1Stories = [
     {
@@ -549,6 +1045,62 @@
   mes1Stories.forEach((s) => stories.push(s));
   activeStoryId = stories[0].id;
 
+  const monthlyDialogues = [
+    {
+      id: 'dlg_m1', reqLesson: 'm1_g7', title: '💬 Diálogo Mes 1 • Saludo y Café',
+      lines: [
+        { spk: 'A', jp: 'こんにちは。わたし は がくせい です。', es: 'Hola. Yo soy estudiante.' },
+        { spk: 'B', jp: 'わたし も がくせい です。すし が すき です か。', es: 'Yo también soy estudiante. ¿Te gusta el sushi?' },
+        { spk: 'A', jp: 'はい、すし が すき です。コーヒー も すき です。', es: 'Sí, me gusta el sushi. También me gusta el café.' },
+        { spk: 'B', jp: 'カフェ で コーヒー を のみます か。', es: '¿Tomamos café en la cafetería?' }
+      ]
+    },
+    {
+      id: 'dlg_m2', reqLesson: 'm2_g10', title: '💬 Diálogo Mes 2 • En la Escuela (Rutina y Pasado)',
+      lines: [
+        { spk: 'A', jp: 'きのう どこ に いきました か。', es: '¿A dónde fuiste ayer?' },
+        { spk: 'B', jp: 'ともだち と カフェ に いきました。', es: 'Fui a la cafetería con un amigo.' },
+        { spk: 'A', jp: 'まいにち なんじ に べんきょうします か。', es: '¿A qué hora estudias todos los días?' },
+        { spk: 'B', jp: 'くじ から よじ まで がっこう で べんきょうします。', es: 'Estudio en la escuela de 9 a 4.' }
+      ]
+    }
+  ];
+
+  function renderMonthlyDialogues() {
+    const tabR = document.getElementById('tab-reading');
+    if (!tabR) return;
+    let card = document.getElementById('monthlyDialoguesCard');
+    if (!card) {
+      card = document.createElement('div');
+      card.id = 'monthlyDialoguesCard';
+      card.className = 'card';
+      tabR.appendChild(card);
+    }
+    card.innerHTML = `
+      <span class="tag tag-amber">Diálogos Simples (1 por Mes • Solo Material Enseñado)</span>
+      <h3 style="margin:6px 0 10px;">Conversaciones Cortas con Audio</h3>
+      ${monthlyDialogues.map((d) => {
+        if (!hasDone(d.reqLesson)) {
+          const reqL = lessons.find((l) => l.id === d.reqLesson);
+          return `<div class="card-alt" style="margin-bottom:10px;">🔒 <strong>${d.title}</strong> — Completa <strong>${reqL ? reqL.title : d.reqLesson}</strong> para desbloquear.</div>`;
+        }
+        return `
+          <div class="card-alt" style="margin-bottom:10px;">
+            <div style="font-weight:700;color:var(--teal);margin-bottom:6px;">${d.title}</div>
+            ${d.lines.map((ln) => `
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid rgba(0,0,0,0.06);">
+                <div>
+                  <span style="font-weight:700;color:var(--teal);">${ln.spk}:</span>
+                  <span class="jp" style="font-weight:700;">${ln.jp}</span>
+                  <div style="font-size:0.82rem;color:var(--muted);">${ln.es}</div>
+                </div>
+                <button class="pill-btn" onclick="speakJP('${ln.jp}')">🔊</button>
+              </div>`).join('')}
+          </div>`;
+      }).join('')}
+    `;
+  }
+
   window.renderStory = function () {
     const sel = document.getElementById('storySelector');
     const cont = document.getElementById('storyContainer');
@@ -562,22 +1114,23 @@
     if (!hasDone(st.reqLesson)) {
       const reqL = lessons.find((l) => l.id === st.reqLesson);
       cont.innerHTML = `<div class="card-alt">🔒 Completa primero <strong>${reqL ? reqL.title : st.reqLesson}</strong> en la Pestaña 1 para desbloquear esta historia.</div>`;
-      return;
+    } else {
+      cont.innerHTML = `<div style="font-size:0.82rem;color:var(--teal);font-weight:700;margin-bottom:8px;">${st.level}</div>` +
+        st.lines.map((line) => `
+          <div class="card-alt" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
+            <div class="blind-text ${blindMode ? 'hidden-text' : ''}" style="flex:1;" onclick="this.classList.remove('hidden-text')">
+              <div class="jp" style="font-size:1.1rem;font-weight:700;">${line.jp}</div>
+              <div class="romaji" style="font-size:0.84rem;color:var(--muted);">${line.romaji}</div>
+              <div style="font-size:0.88rem;margin-top:4px;">${state.lang === 'es' ? line.es : line.en}</div>
+            </div>
+            <button class="pill-btn" onclick="speakJP('${line.jp}')">🔊</button>
+          </div>`).join('');
     }
-    cont.innerHTML = `<div style="font-size:0.82rem;color:var(--teal);font-weight:700;margin-bottom:8px;">${st.level}</div>` +
-      st.lines.map((line) => `
-        <div class="card-alt" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
-          <div class="blind-text ${blindMode ? 'hidden-text' : ''}" style="flex:1;" onclick="this.classList.remove('hidden-text')">
-            <div class="jp" style="font-size:1.1rem;font-weight:700;">${line.jp}</div>
-            <div class="romaji" style="font-size:0.84rem;color:var(--muted);">${line.romaji}</div>
-            <div style="font-size:0.88rem;margin-top:4px;">${state.lang === 'es' ? line.es : line.en}</div>
-          </div>
-          <button class="pill-btn" onclick="speakJP('${line.jp}')">🔊</button>
-        </div>`).join('');
+    renderMonthlyDialogues();
   };
 
   /* =========================================================
-     ETAPA 3 MULTI-EXERCISE MINI-QUEUE + WORKSPACE RENDERER
+     9. ETAPA 3 MULTI-EXERCISE MINI-QUEUE + WORKSPACE RENDERER
   ========================================================= */
   const romajiMap = {};
   const furiganaMap = {};
@@ -594,13 +1147,18 @@
   }
 
   const month1Drills = {
+    u0: [
+      { promptES: '1/3 ¿Cuál escritura se usa para palabras extranjeras (como "tacos")?', answer: ['Katakana'], distractors: ['Hiragana', 'Kanji'], hintES: 'Recuerda: Hiragana = sonidos nativos, Katakana = extranjeras, Kanji = significado.' },
+      { promptES: '2/3 ¿Cuántas vocales tiene el japonés (iguales al español)?', answer: ['5 vocales (a, i, u, e, o)'], distractors: ['3 vocales', '10 vocales'], hintES: 'El japonés tiene exactamente 5 vocales puras, iguales al español mexicano.' },
+      { promptES: '3/3 Orden japonés (preview): elige el orden correcto (Sujeto-Objeto-Verbo):', answer: ['Yo + tacos + como'], distractors: ['Yo + como + tacos', 'Como + yo + tacos'], hintES: 'En japonés el verbo SIEMPRE va al final (SOV).' }
+    ],
     u1: [
-      { promptES: 'Escribe "ai" (amor):', answer: ['あ','い'], distractors: ['う','え','お'] },
-      { promptES: 'Escribe "ie" (casa):', answer: ['い','え'], distractors: ['あ','う','お'] },
-      { promptES: 'Escribe "ue" (arriba):', answer: ['う','え'], distractors: ['あ','い','お'] },
-      { promptES: 'Escribe "ao" (azul):', answer: ['あ','お'], distractors: ['い','う','え'] },
-      { promptES: 'Escribe "au" (encontrarse):', answer: ['あ','う'], distractors: ['い','え','お'] },
-      { promptES: 'Escribe "oi" (oye / sobrino):', answer: ['お','い'], distractors: ['あ','う','え'] }
+      { promptES: 'Escribe "ai" (amor):', answer: ['あ','い'], distractors: ['う','え','お'], hintES: 'Recuerda: あ = a, い = i.' },
+      { promptES: 'Escribe "ie" (casa):', answer: ['い','え'], distractors: ['あ','う','お'], hintES: 'Recuerda: い = i, え = e.' },
+      { promptES: 'Escribe "ue" (arriba):', answer: ['う','え'], distractors: ['あ','い','お'], hintES: 'Recuerda: う = u, え = e.' },
+      { promptES: 'Escribe "ao" (azul):', answer: ['あ','お'], distractors: ['い','う','え'], hintES: 'Recuerda: あ = a, お = o.' },
+      { promptES: 'Escribe "au" (encontrarse):', answer: ['あ','う'], distractors: ['い','え','お'], hintES: 'Recuerda: あ = a, う = u.' },
+      { promptES: 'Escribe "oi" (oye / sobrino):', answer: ['お','い'], distractors: ['あ','う','え'], hintES: 'Recuerda: お = o, い = i.' }
     ],
     u2: [
       { promptES: 'Escribe "iro" (color):', answer: ['い','ろ'], distractors: ['ら','る','あ'] },
@@ -797,32 +1355,50 @@
     const s2 = l.stage2Label || 'Etapa 2 • Escucha y Repite';
     const s3 = `${l.stage3Label || 'Etapa 3 • Práctica'} • Ejercicio ${window._drillIdx + 1}/${queue.length}`;
     const tapHint = 'Toca cada bloque arriba para escuchar y repetir.';
-    const zoneHint = step.audioOnly ? 'Escucha el audio y toca la sílaba correcta...' : (l.isScript ? 'Toca las letras de abajo...' : 'Toca los bloques de abajo para armar la oración...');
+    const zoneHint = step.audioOnly ? 'Escucha el audio y toca la sílaba correcta...' : (l.isScript ? 'Toca las opciones de abajo...' : 'Toca los bloques de abajo para armar la oración...');
+
+    const isIntroLesson = l.id === 'u0' || l.id === 'u1';
+    const showRomajiNow = isIntroLesson ? window._introRomajiOn : false;
 
     const renderTileLabel = (t) => {
       const rom = romajiMap[t] || '';
       const mastered = (state.blockMastery[t] || 0) >= 3;
-      const showRom = !step.audioOnly && rom && !mastered;
+      const showRom = !step.audioOnly && showRomajiNow && rom && !mastered;
       return `<span class="jp" style="display:block;">${renderRuby(t)}</span>${showRom ? `<span class="romaji" style="display:block;font-size:0.72rem;color:var(--muted);">${rom}</span>` : ''}`;
     };
 
+    const romajiSwitchHtml = isIntroLesson ? `
+      <button class="pill-btn ${window._introRomajiOn ? 'active' : ''}" onclick="toggleIntroRomaji()" style="font-size:0.78rem;">
+        Romaji: ${window._introRomajiOn ? 'SÍ' : 'NO'}
+      </button>` : '';
+
+    const theoryHtml = getTheoryBlockHtml(l);
+
     document.getElementById('lessonWorkspace').innerHTML = `
-      <span class="tag tag-teal">${s1}</span>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <span class="tag tag-teal">${s1}</span>
+        ${romajiSwitchHtml}
+      </div>
       <h2 style="margin:6px 0;">${l.title}</h2>
+      ${theoryHtml}
       <p style="margin-bottom:14px;">${isES ? l.ruleES : l.ruleEN}</p>
 
       <span class="tag tag-amber">${s2}</span>
+      ${!l.isScript ? colorLegendHtml : ''}
       <div class="anatomy-row">
         ${l.chunks.map((c, idx) => `
           <div class="chunk ${c.role}" onclick="inspectChunk('${l.id}', ${idx})">
             <span class="jp jp-main">${renderRuby(c.jp)}</span>
-            <span class="romaji">${c.romaji}</span>
+            ${showRomajiNow ? `<span class="romaji">${c.romaji}</span>` : ''}
           </div>
         `).join('')}
       </div>
       <div id="chunkDetail" class="card-alt" style="font-size:0.88rem; margin-bottom:16px; color:var(--muted);">${tapHint}</div>
 
-      <span class="tag tag-green">${s3}</span>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <span class="tag tag-green">${s3}</span>
+        ${theoryHtml ? `<a href="#lessonTheoryBox" onclick="event.preventDefault(); document.getElementById('lessonTheoryBox')?.scrollIntoView({behavior:'smooth'});" style="font-size:0.8rem;color:var(--teal);font-weight:700;text-decoration:none;">Ver teoría ↑</a>` : ''}
+      </div>
       <p style="font-weight:700; margin-top:6px;">${step.promptES}</p>
 
       <div class="drop-zone" id="puzzleZone">
@@ -837,7 +1413,7 @@
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
         <button class="btn btn-green" onclick="checkPuzzle('${l.id}')">Comprobar Orden</button>
         <button class="btn btn-outline" onclick="puzzleSelected=[]; renderLessonWorkspace();">Limpiar</button>
-        <button class="btn btn-primary" onclick="speakJP('${step.answer.join('')}')">🔊 ${step.audioOnly ? 'Escuchar Sílaba' : 'Escuchar Frase'}</button>
+        ${l.id !== 'u0' ? `<button class="btn btn-primary" onclick="speakJP('${step.answer.join('')}')">🔊 ${step.audioOnly ? 'Escuchar Sílaba' : 'Escuchar Frase'}</button>` : ''}
       </div>
       <div id="puzzleFeedback" style="margin-top:10px; font-weight:700;"></div>
     `;
@@ -850,7 +1426,7 @@
     const ok = JSON.stringify(puzzleSelected) === JSON.stringify(step.answer);
     const fb = document.getElementById('puzzleFeedback');
     if (ok) {
-      speakJP(step.answer.join(''));
+      if (l.id !== 'u0') speakJP(step.answer.join(''));
       step.answer.forEach((t) => { state.blockMastery[t] = (state.blockMastery[t] || 0) + 1; });
       if (window._drillIdx < queue.length - 1) {
         fb.style.color = 'var(--green)';
@@ -863,20 +1439,27 @@
           if (nextStep && nextStep.audioOnly) speakJP(nextStep.answer.join(''));
         }, 850);
       } else {
-        fb.style.color = 'var(--green)';
-        fb.textContent = `🎉 ¡Set completo (${queue.length}/${queue.length})! Dominaste esta lección.`;
         if (!state.completedLessons.includes(lessonId)) state.completedLessons.push(lessonId);
         saveLocal(true);
         refreshAll();
+        const fbAfter = document.getElementById('puzzleFeedback');
+        if (fbAfter) {
+          fbAfter.style.color = 'var(--green)';
+          if (lessonId === 'u1') {
+            fbAfter.innerHTML = `✅ ¡Correcto! (${queue.length}/${queue.length}) 🎉 ¡Lección 1 completada!<br><span style="font-weight:400;color:var(--text);">Acabas de dominar las 5 vocales (あいうえお) y 6 palabras reales (あい・いえ・うえ・あお・あう・おい).<br>Siguiente paso: la Lección 2 te enseñará la "R" suave japonesa (らりるれろ).</span>`;
+          } else {
+            fbAfter.textContent = `✅ ¡Correcto! (${queue.length}/${queue.length}) 🎉 ¡Set completo! Dominaste esta lección.`;
+          }
+        }
       }
     } else {
       fb.style.color = 'var(--coral)';
-      fb.textContent = `❌ Casi. Respuesta esperada: ${step.answer.join(' ')}`;
+      fb.innerHTML = `❌ Casi. ${getWrongHint(l, step)}`;
     }
   };
 
   /* =========================================================
-     GATED TAB 3 (NON-DESTRUCTIVE + SAFE renderLeeches GUARD)
+     10. GATED TAB 3 (NON-DESTRUCTIVE + SAFE renderLeeches)
   ========================================================= */
   const origRenderLeeches = window.renderLeeches;
   window.renderLeeches = function () {
@@ -971,8 +1554,220 @@
   };
 
   /* =========================================================
-     GATED SRS + TAB 4 SHADOWING
+     11. PART C.1 & C.2: "VOCABULARIO POR TEMA" & "ARMA LA ORACIÓN"
   ========================================================= */
+  const themedVocabSets = [
+    {
+      name: 'Colores', reqLesson: 'h7',
+      words: [
+        ['あか', 'aka', 'rojo'], ['あお', 'ao', 'azul'], ['きいろ', 'kiiro', 'amarillo'],
+        ['みどり', 'midori', 'verde'], ['しろ', 'shiro', 'blanco'], ['くろ', 'kuro', 'negro']
+      ]
+    },
+    {
+      name: 'Números (1–10)', reqLesson: 'h7',
+      words: [
+        ['いち', 'ichi', '1'], ['に', 'ni', '2'], ['さん', 'san', '3'], ['よん', 'yon', '4'], ['ご', 'go', '5'],
+        ['ろく', 'roku', '6'], ['なな', 'nana', '7'], ['はち', 'hachi', '8'], ['きゅう', 'kyū', '9'], ['じゅう', 'jū', '10']
+      ]
+    },
+    {
+      name: 'Familia', reqLesson: 'h7',
+      words: [
+        ['ちち', 'chichi', 'papá (mío)'], ['はは', 'haha', 'mamá (mía)'],
+        ['あに', 'ani', 'hermano mayor'], ['あね', 'ane', 'hermana mayor'],
+        ['おとうと', 'otōto', 'hermano menor'], ['いもうと', 'imōto', 'hermana menor']
+      ]
+    },
+    {
+      name: 'Animales', reqLesson: 'h7',
+      words: [
+        ['いぬ', 'inu', 'perro'], ['ねこ', 'neko', 'gato'],
+        ['とり', 'tori', 'pájaro'], ['さかな', 'sakana', 'pez'], ['くま', 'kuma', 'oso']
+      ]
+    },
+    {
+      name: 'Comida', reqLesson: 'k4',
+      words: [
+        ['すし', 'sushi', 'sushi'], ['ラーメン', 'rāmen', 'ramen'], ['タコス', 'takosu', 'tacos'],
+        ['コーヒー', 'kōhī', 'café'], ['パン', 'pan', 'pan'], ['みず', 'mizu', 'agua']
+      ]
+    },
+    {
+      name: 'Partes del cuerpo', reqLesson: 'h7',
+      words: [
+        ['め', 'me', 'ojo'], ['みみ', 'mimi', 'oreja'], ['くち', 'kuchi', 'boca'],
+        ['て', 'te', 'mano'], ['あし', 'ashi', 'pie / pierna'], ['かお', 'kao', 'cara']
+      ]
+    },
+    {
+      name: 'Días de la semana', reqLesson: 'm2_g9',
+      words: [
+        ['げつようび', 'getsuyōbi', 'lunes'], ['かようび', 'kayōbi', 'martes'], ['すいようび', 'suiyōbi', 'miércoles'],
+        ['もくようび', 'mokuyōbi', 'jueves'], ['きんようび', 'kinyōbi', 'viernes'],
+        ['どようび', 'doyōbi', 'sábado'], ['にちようび', 'nichiyōbi', 'domingo']
+      ]
+    }
+  ];
+
+  function mountThemedVocab() {
+    const tabRoadmap = document.getElementById('tab-roadmap');
+    if (!tabRoadmap) return;
+    let card = document.getElementById('themedVocabCard');
+    if (!card) {
+      card = document.createElement('div');
+      card.id = 'themedVocabCard';
+      card.className = 'card';
+      tabRoadmap.appendChild(card);
+    }
+    const prevIdx = parseInt(document.getElementById('themedVocabSelect')?.value || '0', 10);
+    card.innerHTML = `
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+        <div>
+          <span class="tag tag-teal">Aprende Como Niño • Vocabulario por Tema</span>
+          <h3 style="margin-top:4px;">Vocabulario por Tema (con Audio)</h3>
+        </div>
+        <select id="themedVocabSelect">
+          ${themedVocabSets.map((s, i) => `<option value="${i}" ${i === prevIdx ? 'selected' : ''}>${hasDone(s.reqLesson) ? '' : '🔒 '}${s.name} (${s.words.length})</option>`).join('')}
+        </select>
+      </div>
+      <div id="themedVocabGrid"></div>
+    `;
+    const renderTheme = (idx) => {
+      const set = themedVocabSets[idx] || themedVocabSets[0];
+      const grid = document.getElementById('themedVocabGrid');
+      if (!hasDone(set.reqLesson)) {
+        const reqL = lessons.find((l) => l.id === set.reqLesson);
+        grid.innerHTML = `<div class="card-alt">🔒 Completa <strong>${reqL ? reqL.title : set.reqLesson}</strong> para desbloquear el tema <strong>${set.name}</strong> (solo evaluamos kana ya enseñado).</div>`;
+        return;
+      }
+      grid.innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:8px;">` +
+        set.words.map(([jp, rom, es]) => `
+          <div class="card-alt" style="padding:10px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <div>
+              <strong class="jp" style="font-size:1.05rem;">${jp}</strong>
+              <div style="font-size:0.84rem;font-weight:700;">${es}</div>
+            </div>
+            <button class="pill-btn" onclick="speakJP('${jp}')">🔊</button>
+          </div>`).join('') + `</div>`;
+    };
+    document.getElementById('themedVocabSelect').addEventListener('change', (e) => renderTheme(parseInt(e.target.value, 10)));
+    renderTheme(Math.min(prevIdx, themedVocabSets.length - 1));
+  }
+
+  // PART C.2 & C.3: "Arma la oración" (SOV) with color-coded chips
+  const sovBuilderBank = [
+    { reqLesson: 'm1_g1', es: 'Esto es café (4 piezas)', pieces: [['これ','topic'], ['は','particle'], ['コーヒー','object'], ['です','verb']] },
+    { reqLesson: 'u4', es: 'Como sushi (3 piezas)', pieces: [['すし','object'], ['を','particle'], ['たべます','verb']] },
+    { reqLesson: 'u5', es: 'Tomo café (3 piezas)', pieces: [['コーヒー','object'], ['を','particle'], ['のみます','verb']] },
+    { reqLesson: 'u8', es: 'Voy a Tokio (3 piezas)', pieces: [['とうきょう','place'], ['に','particle'], ['いきます','verb']] },
+    { reqLesson: 'm2_g8', es: 'Despierto a las 7 (3 piezas)', pieces: [['しちじ','place'], ['に','particle'], ['おきます','verb']] },
+    { reqLesson: 'm2_g6', es: 'Ayer comí ramen (4 piezas)', pieces: [['きのう','place'], ['ラーメン','object'], ['を','particle'], ['たべました','verb']] }
+  ];
+  window._sovIdx = 0;
+  window._sovPicked = [];
+
+  window.pickSovPiece = function (txt) { window._sovPicked.push(txt); mountSovBuilder(); };
+  window.removeSovPiece = function (i) { window._sovPicked.splice(i, 1); mountSovBuilder(); };
+  window.nextSovBuilder = function () { window._sovIdx++; window._sovPicked = []; mountSovBuilder(); };
+  window.checkSovBuilder = function () {
+    const unlocked = sovBuilderBank.filter((b) => hasDone(b.reqLesson));
+    if (!unlocked.length) return;
+    const item = unlocked[window._sovIdx % unlocked.length];
+    const expected = item.pieces.map((p) => p[0]);
+    const ok = JSON.stringify(window._sovPicked) === JSON.stringify(expected);
+    const fb = document.getElementById('sovBuilderFb');
+    if (ok) {
+      speakJP(expected.join(''));
+      if (fb) { fb.style.color = 'var(--green)'; fb.textContent = '✅ ¡Excelente orden SOV! El verbo quedó al final.'; }
+    } else if (fb) {
+      fb.style.color = 'var(--coral)';
+      fb.textContent = '❌ Recuerda el orden de colores: Tema/Lugar/Objeto → Partícula → Verbo al final.';
+    }
+  };
+
+  function mountSovBuilder() {
+    const tabRoadmap = document.getElementById('tab-roadmap');
+    if (!tabRoadmap) return;
+    let card = document.getElementById('sovBuilderCard');
+    if (!card) {
+      card = document.createElement('div');
+      card.id = 'sovBuilderCard';
+      card.className = 'card';
+      tabRoadmap.appendChild(card);
+    }
+    const unlocked = sovBuilderBank.filter((b) => hasDone(b.reqLesson));
+    if (!unlocked.length) {
+      card.innerHTML = `<span class="tag tag-green">Aprende Como Niño • Arma y Separa la Oración</span><div class="card-alt" style="margin-top:8px;">🔒 Completa <strong>M1-1 (A は B です)</strong> para desbloquear el constructor de oraciones SOV por colores.</div>`;
+      return;
+    }
+    const item = unlocked[window._sovIdx % unlocked.length];
+    const roleOf = Object.fromEntries(item.pieces);
+    const shuffled = [...item.pieces].sort((a, b) => a[0].localeCompare(b[0]));
+
+    card.innerHTML = `
+      <span class="tag tag-green">Aprende Como Niño • Arma y Separa la Oración (SOV)</span>
+      <h3 style="margin:6px 0 4px;">Arma la oración con colores</h3>
+      ${colorLegendHtml}
+      <div style="font-weight:700;margin-bottom:8px;">Meta: "${item.es}"</div>
+      <div class="drop-zone" style="margin-bottom:10px;">
+        ${window._sovPicked.length === 0 ? '<span style="color:var(--muted);font-size:0.84rem;">Toca las piezas de colores en orden SOV...</span>' :
+          window._sovPicked.map((t, i) => `<button class="sp-chip sp-${roleOf[t] || 'topic'}" style="cursor:pointer;" onclick="removeSovPiece(${i})">${t}</button>`).join('')}
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+        ${shuffled.map(([txt, role]) => `<button class="sp-chip sp-${role}" style="cursor:pointer;padding:6px 10px;" onclick="pickSovPiece('${txt}')">${txt}</button>`).join('')}
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-green" onclick="checkSovBuilder()">Comprobar</button>
+        <button class="btn btn-outline" onclick="window._sovPicked=[]; mountSovBuilder();">Limpiar</button>
+        <button class="btn btn-primary" onclick="speakJP('${item.pieces.map((p) => p[0]).join('')}')">🔊 Escuchar</button>
+        <button class="btn btn-outline" onclick="nextSovBuilder()">Siguiente →</button>
+      </div>
+      <div id="sovBuilderFb" style="margin-top:8px;font-weight:700;font-size:0.88rem;"></div>
+    `;
+  }
+
+  /* =========================================================
+     12. TAB 4 EXPLAINER + TU RUTA + AUDIO TEST BUTTON ON TAB 1
+  ========================================================= */
+  function mountTab4SrsExplainer() {
+    const tabSrs = document.getElementById('tab-srs');
+    if (!tabSrs || document.getElementById('srsExplainerCard')) return;
+    const box = document.createElement('div');
+    box.id = 'srsExplainerCard';
+    box.className = 'card-alt';
+    box.style.marginBottom = '12px';
+    box.style.fontSize = '0.86rem';
+    box.innerHTML = `<strong>¿Qué es el SRS?</strong> Es un repaso inteligente que te muestra cada tarjeta justo antes de que la olvides. Repasar con horario vence a releer tus apuntes. <strong>Tip:</strong> revisa primero las tarjetas rojas / pendientes hoy.`;
+    tabSrs.insertBefore(box, tabSrs.firstChild);
+  }
+
+  function updateTuRutaStatus() {
+    const tabR = document.getElementById('tab-roadmap');
+    if (!tabR) return;
+    let banner = document.getElementById('tuRutaStatusBanner');
+    if (!banner) {
+      const firstCard = tabR.querySelector('.card');
+      if (!firstCard) return;
+      banner = document.createElement('div');
+      banner.id = 'tuRutaStatusBanner';
+      banner.className = 'card-alt';
+      banner.style.marginTop = '10px';
+      banner.style.fontSize = '0.85rem';
+      firstCard.appendChild(banner);
+    }
+    const nextLesson = lessons.find((l) => !state.completedLessons.includes(l.id));
+    const inMonth2 = nextLesson && nextLesson.id.startsWith('m2_');
+    const where = inMonth2 ? 'Mes 2 • Verbos + Pasado + Tiempo' : 'Mes 1 • Sonidos + Frases Básicas';
+    const nextLabel = nextLesson ? nextLesson.title : '¡Completaste Mes 1 y Mes 2!';
+    banner.innerHTML = `
+      <div>📍 <strong>Tu Ruta — Estás aquí:</strong> ${where} &nbsp;•&nbsp; <strong>Siguiente:</strong> ${nextLabel}</div>
+      <div style="margin-top:8px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+        <button class="pill-btn" onclick="runAudioTest('tab1AudioTestOut')">🔊 Probar audio</button>
+        <span id="tab1AudioTestOut" style="font-size:0.78rem;color:var(--muted);"></span>
+      </div>`;
+  }
+
   window.updateSrsBadges = function () {
     const unlockedCount = state.srs.filter((c) => hasDone(c.reqLesson)).length;
     const dTab = document.getElementById('desktopSrsTab');
@@ -1001,11 +1796,15 @@
     if (badge) badge.textContent = `Progreso general: ${p.pct}% (${p.doneLessons}/${p.totalLessons} lecciones • ${p.masteredSrs}/${p.totalSrs} SRS)`;
     const bar = document.getElementById('hoursProgressBar');
     if (bar) bar.style.width = `${p.pct}%`;
+    updateTuRutaStatus();
+    mountSovBuilder();
+    mountThemedVocab();
     window.updateSrsBadges();
     renderTab4LowerSections();
   };
 
   window.renderSRS = function () {
+    mountTab4SrsExplainer();
     const now = Date.now();
     const unlocked = state.srs.filter((c) => hasDone(c.reqLesson));
     const due = unlocked.filter((c) => (c.nextDue || 0) <= now);
@@ -1085,7 +1884,7 @@
   };
 
   /* =========================================================
-     WEEKLY VOCABULARY BROWSER (BOTTOM OF TAB 1)
+     13. WEEKLY VOCABULARY BROWSER (BOTTOM OF TAB 1)
   ========================================================= */
   const allVocab = {
     'Semana 1 — Saludos y Personas': [
@@ -1153,7 +1952,10 @@
     renderWeek(Math.min(prevIdx, weeks.length - 1));
   }
 
+  mountSovBuilder();
+  mountThemedVocab();
   mountVocabBrowser();
+  mountTab4SrsExplainer();
 
   const tabReading = document.getElementById('tab-reading');
   if (tabReading) {
@@ -1167,7 +1969,7 @@
   const origSwitchTab = window.switchTab;
   window.switchTab = function (tabId) {
     if (typeof origSwitchTab === 'function') origSwitchTab(tabId);
-    if (tabId === 'srs') renderTab4LowerSections();
+    if (tabId === 'srs') { mountTab4SrsExplainer(); renderTab4LowerSections(); }
     if (tabId === 'reading') renderStory();
     if (tabId === 'writing') renderCharButtons();
   };
@@ -1175,9 +1977,9 @@
   if (typeof refreshAll === 'function') refreshAll();
 
   /* =========================================================
-     ASYNC LOAD: /data/mes1.json
+     14. ASYNC LOAD: /data/mes1.json & /data/mes2.json (NO-STORE)
   ========================================================= */
-  fetch('/data/mes1.json?v=20261127')
+  fetch('/data/mes1.json?v=20261130b', { cache: 'no-store' })
     .then((r) => (r.ok ? r.json() : null))
     .then((mes1) => {
       if (!mes1 || !mes1.vocab) return;
@@ -1197,10 +1999,7 @@
     })
     .catch((err) => console.error('[mes-loader] Error loading mes1.json:', err));
 
-  /* =========================================================
-     ASYNC LOAD: /data/mes2.json (DEFENSIVE KANJI + VISIBLE ERRORS)
-  ========================================================= */
-  fetch('/data/mes2.json?v=20261127')
+  fetch('/data/mes2.json?v=20261130b', { cache: 'no-store' })
     .then((r) => (r.ok ? r.json() : null))
     .then((mes2) => {
       if (!mes2) return;
